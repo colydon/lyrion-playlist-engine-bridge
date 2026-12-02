@@ -273,6 +273,26 @@ def test_hits_priority(connection: sqlite3.Connection) -> None:
         check(103 not in seen, f"{playlist}: kersthit 103 hoort hier niet (thema-selectie)")
 
 
+def test_christmas_schedule(connection: sqlite3.Connection) -> None:
+    """Het kerstaandeel loopt geleidelijk op; lees het direct uit de SQL."""
+    schedule = {
+        "11-30": 0.00, "12-01": 0.15, "12-04": 0.15, "12-05": 0.00,
+        "12-06": 0.30, "12-09": 0.30, "12-10": 0.50, "12-15": 0.50,
+        "12-16": 0.70, "12-19": 0.70, "12-20": 1.00, "12-26": 1.00, "12-27": 0.00,
+    }
+    for playlist in ("DagMix", "AvondMix", "SummerMix"):
+        for day, expected in schedule.items():
+            text = sql_for(playlist, day)
+            head = text.split("genre_flags as (")[0].strip().rstrip(",").strip()
+            actual = float(
+                connection.execute(head + " select christmas_share from settings").fetchone()[0]
+            )
+            check(
+                abs(actual - expected) < 1e-9,
+                f"{playlist} op {day}: kerstaandeel {actual}, verwacht {expected}",
+            )
+
+
 def test_engine_genre_rules(library_db: Path, persist_db: Path) -> None:
     """Engine: herhaling binnen een sessie + maximaal één in de wachtrij."""
     playlists_dir = TMP / "playlists"
@@ -361,6 +381,7 @@ def main() -> int:
     # lastPlayed-waarden die de rotatietest hierna zet mogen nog niet gelden.
     test_theme_playlist_january(connection)
     test_hits_priority(connection)
+    test_christmas_schedule(connection)
     test_newyear_rotation(connection, persist_db)
 
     # Alle SQL-bestanden moeten in elk geval uitvoerbaar zijn.

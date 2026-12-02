@@ -19,8 +19,10 @@
 --
 -- Christmas schedule (local LMS time):
 -- Dec 5     : 0% Christmas (Sinterklaas only; never mix the two)
--- Dec 1-4 and Dec 6-9: 30% Christmas
--- Dec 10-19 : 65% Christmas
+-- Dec 1-4   : 15% Christmas
+-- Dec 6-9   : 30% Christmas
+-- Dec 10-15 : 50% Christmas
+-- Dec 16-19 : 70% Christmas
 -- Dec 20-26 : 100% Christmas
 -- Dec 27-Nov 30: 0% Christmas
 --
@@ -70,8 +72,11 @@ settings as (
         case
             -- Dec 5: Sinterklaas only, keep Christmas completely out.
             when strftime('%m-%d', 'now', 'localtime') = '12-05' then 0.00
-            when strftime('%m-%d', 'now', 'localtime') between '12-01' and '12-09' then 0.30
-            when strftime('%m-%d', 'now', 'localtime') between '12-10' and '12-19' then 0.65
+            -- Rustig opbouwen: 15% -> 30% -> 50% -> 70% -> 100%.
+            when strftime('%m-%d', 'now', 'localtime') between '12-01' and '12-04' then 0.15
+            when strftime('%m-%d', 'now', 'localtime') between '12-06' and '12-09' then 0.30
+            when strftime('%m-%d', 'now', 'localtime') between '12-10' and '12-15' then 0.50
+            when strftime('%m-%d', 'now', 'localtime') between '12-16' and '12-19' then 0.70
             when strftime('%m-%d', 'now', 'localtime') between '12-20' and '12-26' then 1.00
             else 0.00
         end as christmas_share,

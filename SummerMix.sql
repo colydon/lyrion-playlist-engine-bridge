@@ -61,8 +61,11 @@ settings as (
         case
             -- 5 december: alleen Sinterklaas, geen Kerst erdoorheen.
             when strftime('%m-%d', 'now', 'localtime') = '12-05' then 0.00
-            when strftime('%m-%d', 'now', 'localtime') between '12-01' and '12-09' then 0.30
-            when strftime('%m-%d', 'now', 'localtime') between '12-10' and '12-19' then 0.65
+            -- Rustig opbouwen: 15% -> 30% -> 50% -> 70% -> 100%.
+            when strftime('%m-%d', 'now', 'localtime') between '12-01' and '12-04' then 0.15
+            when strftime('%m-%d', 'now', 'localtime') between '12-06' and '12-09' then 0.30
+            when strftime('%m-%d', 'now', 'localtime') between '12-10' and '12-15' then 0.50
+            when strftime('%m-%d', 'now', 'localtime') between '12-16' and '12-19' then 0.70
             when strftime('%m-%d', 'now', 'localtime') between '12-20' and '12-26' then 1.00
             else 0.00
         end as christmas_share,

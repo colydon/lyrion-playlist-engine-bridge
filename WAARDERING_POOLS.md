@@ -109,8 +109,9 @@ lijst: de playlist valt nooit stil.
 - **Kerst** heeft hoge ratings (meestal 4–5 ster) juist om vaker gedraaid te
   worden. Binnen kerst geldt dezelfde tabel, dus 5-sterren-kerst komt het
   vaakst langs en 4-sterren-kerst het minst vaak van de drie. De
-  seizoenspercentages (30% in de eerste dagen van december, 65% daarna, 100%
-  van 20 t/m 26 december) zijn onveranderd.
+  seizoenspercentages lopen sinds 2 december 2026 geleidelijk op: 15% (1-4
+  dec), 0% (5 dec, Sinterklaas), 30% (6-9 dec), 50% (10-15 dec), 70% (16-19
+  dec) en 100% (20-26 dec).
 - **Sinterklaas** komt alleen op 5 december langs (33%), nooit samen met kerst.
   Die nummers zijn onbeoordeeld en mogen daarom alleen op die dag mee.
 - **Fout**: een fout nummer met 4,0 ster of hoger gedraagt zich als een hit en

@@ -36,10 +36,16 @@ filtersets ooit terugkomen; zonder filtersets doen ze niets.
 
 CHRISTMAS SCHEDULE (local LMS time)
 - Dec 5: 0% (Sinterklaas only, never combine the two)
-- Dec 1-4 and Dec 6-9: 30%
-- Dec 10-19: 65%
+- Dec 1-4: 15%
+- Dec 6-9: 30%
+- Dec 10-15: 50%
+- Dec 16-19: 70%
 - Dec 20-26: 100%
 - Dec 27-Nov 30: 0%
+
+Het aandeel loopt dus geleidelijk op in plaats van in twee grote stappen. Het
+is een kans per selectie, geen quotum per uur: op een dag met 15% komt er
+gemiddeld ongeveer 1 op de 7 nummers uit de kerstpool.
 
 SINTERKLAAS SCHEDULE (local LMS time)
 - Dec 5: 33%
@@ -454,6 +460,40 @@ aantal nummers, blijft dat ook kloppen als er veel meer lounge-nummers bij komen
 (het aandeel blijft 15%, elk nummer wordt zeldzamer).
 Handmatig queueen kan gewoon: het is een selectieregel in de SQL, geen filter in
 LMS of Custom Skip. Aanpassen: `gf.is_lounge` in de betreffende .sql-bestanden.
+
+CASTBRIDGE: SPELER START NIET / VALT CONTINU WEG (twee bridges)
+Symptoom: één speler (bijv. Kantoor) begint steeds geen muziek; de engine logt
+om de paar minuten "Playback for <id> never started (queue index .., time
+0.00s); power-cycling the Cast receiver" en soms "recovered". In
+castbridge.log staan tienduizenden regels per minuut: steeds
+"error reading from socket: closed", "slimproto connected" en
+"set playername" voor alle spelers.
+
+Oorzaak: er draaien TWEE squeeze2cast-processen met dezelfde castbridge.xml.
+Ze melden dezelfde spelers-mac's bij LMS aan; LMS sluit bij elke aanmelding de
+verbinding van de andere. De twee bridges gooien elkaar zo in een lus (de
+reconnect-storm), en de wachtrij-opdrachten en de audiostream komen bij
+verschillende processen terecht -> de Cast-speler start nooit (tijd blijft 0).
+Ontstaat als een bridge een LMS-herstart overleeft (ppid 1, wees) en de plugin
+daarna een nieuwe bridge start.
+
+Controle:
+    ps -o pid,ppid,etime,args | grep "[s]queeze2cast"      (moet 1 regel zijn)
+    tail -n 300 /var/log/slimserver/castbridge.log | cut -c1-6 | uniq -c
+      (normaal ~250 regels/min; bij een storm >10.000)
+    curl -s -d '{"id":1,"method":"slim.request","params":["",["players",0,50]]}' \
+        http://127.0.0.1:9000/jsonrpc.js      (geen dubbele namen)
+
+Oplossen (terug naar één bridge, gestart door LMS):
+    cp -p /usr/local/slimserver/prefs/castbridge.xml \
+          /usr/local/slimserver/prefs/castbridge.xml.bak-$(date +%Y%m%d)
+    sudo /usr/local/etc/init.d/slimserver stop > /dev/null 2>&1 < /dev/null
+    for p in $(ps -o pid,args | grep "[s]queeze2cast" | awk '{print $1}'); do kill -9 "$p"; done
+    sudo /usr/local/etc/init.d/slimserver start > /dev/null 2>&1 < /dev/null
+Daarna: precies één bridge met ppid = slimserver.pl en dezelfde
+device-instellingen in castbridge.xml (mode mp3, stop_receiver 0, groepen
+mp3+96000). Een LMS-herstart zet alle engine-sessies op "suspended"; hervat ze
+met POST /api/start (of de Homey-knop).
 
 CASTBRIDGE: WELKE SPELER WELKE MODUS
 Deze Pi heeft geen mp3-encoder en geen mp3-decoder: LMS heeft alleen de eigen
