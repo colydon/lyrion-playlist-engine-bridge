@@ -17,6 +17,14 @@ CHECK_INTERVAL=30
 HEALTH_TIMEOUT=10
 MAX_FAILED_CHECKS=2
 
+# Muziekshare: zonder mount kan LMS geen enkel bestand openen ("File missing")
+# en start er dus niets, terwijl de engine en Homey gewoon werken. Bij een koude
+# start wil de CIFS-mount nog wel eens mislukken; mount_music.sh decodeert het
+# URL-escaped wachtwoord uit netmounts.conf (mount.cifs weigert dat anders met
+# STATUS_LOGON_FAILURE). De helper leest die config zelf (root via sudo), want
+# netmounts.conf is niet leesbaar voor tc.
+MOUNT_HELPER="$ENGINE_DIR/mount_music.sh"
+
 timestamp() {
     date '+%Y-%m-%d %H:%M:%S'
 }
@@ -92,6 +100,7 @@ API_PORT="$(read_config_value port 2>/dev/null)"
 HEALTH_URL="http://127.0.0.1:${API_PORT}/api/health"
 
 FAILED_CHECKS=0
+MUSIC_MISSING=0
 LAST_RATING_SYNC=0
 SCAN_SEEN=0
 SCAN_DONE_AT=0
@@ -118,6 +127,23 @@ while :; do
             sleep 2
             start_engine
             FAILED_CHECKS=0
+        fi
+    fi
+
+    # Muziekshare: bij een mislukte mount bij de start komt hij hier binnen een
+    # ronde alsnog terug. Zonder share speelt er niets, ook al is de engine gezond.
+    if [ -x "$MOUNT_HELPER" ]; then
+        if sudo -n "$MOUNT_HELPER" --check >/dev/null 2>&1; then
+            MUSIC_MISSING=0
+        else
+            if [ "$MUSIC_MISSING" = "0" ]; then
+                log_line "Music share is not mounted; trying to mount it."
+                MUSIC_MISSING=1
+            fi
+            if sudo -n "$MOUNT_HELPER" 3 >/dev/null 2>&1; then
+                log_line "Music share mounted."
+                MUSIC_MISSING=0
+            fi
         fi
     fi
 

@@ -34,6 +34,36 @@ wel handmatig starten of in een wachtrij zetten. Ook de DPL-acties in
 DagMix.sql (`customskip setfilter dagmix.cs.xml`) blijven staan voor als de
 filtersets ooit terugkomen; zonder filtersets doen ze niets.
 
+NA EEN REBOOT (piCorePlayer)
+Deze Pi draait alles in RAM; alleen wat in de backup-lijst staat overleeft een
+reboot. Twee dingen gingen daar op 4 december 2026 mis:
+
+1. /home/tc/playlist_engine was teruggezet naar de snapshot van 4 oktober
+   (oude engine zonder /api/state, oude SQL's, geen sync_ratings.py), omdat er
+   sinds die datum geen `pcp bu` meer was gedraaid. Homes flows faalden daardoor
+   ("Unknown route: /api/state") en de kerst/hits-regels waren weg.
+   => Na ELKE deploy: `pcp bu` (schrijft /mnt/mmcblk0p2/tce/mydata.tgz).
+      Controle: `tar tzf /mnt/mmcblk0p2/tce/mydata.tgz | grep playlist_engine`
+      en de datum van mydata.tgz.
+2. /mnt/music was niet gemount: LMS logde bij elk nummer "File missing" /
+   "stream failed to open" en er startte niets. De engine deed het wel, dus
+   Homey "werkte" maar er kwam geen muziek.
+   Oorzaak: piCorePlayer bewaart het CIFS-wachtwoord URL-escaped
+   (NETMOUNTPASS=...%21 in /usr/local/etc/pcp/netmounts.conf) en mount.cifs
+   weigert dat met STATUS_LOGON_FAILURE (dmesg: cifs_mount failed -13); bij een
+   koude start is de NAS ook niet altijd meteen bereikbaar.
+   => `mount_music.sh` (in /home/tc/playlist_engine, bron tools/mount_music.sh)
+      leest netmounts.conf via sudo, decodeert het wachtwoord en mount met een
+      paar pogingen. bootlocal.sh roept hem aan vóór de watchdog, en de
+      watchdog controleert elke ronde (`mount_music.sh --check`) en zet de
+      share zo nodig zelf terug. Getest: share losgekoppeld -> binnen één
+      ronde weer gemount.
+
+Draait de watchdog na een reboot als root (oude bootlocal), dan kan `tc` hem
+niet meer killen en maakt de engine root-bestanden aan. bootlocal start hem
+daarom met `su tc -c`. Handmatig herstarten: `sh restart_engine.sh`
+(kopie: tools/restart_engine_remote.sh).
+
 CHRISTMAS SCHEDULE (local LMS time)
 - Dec 5: 0% (Sinterklaas only, never combine the two)
 - Dec 1-4: 15%
