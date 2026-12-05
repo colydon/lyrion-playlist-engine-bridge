@@ -656,6 +656,11 @@ De engine knipt de wachtrij dan af tot het nummer dat nu speelt: dat nummer loop
 gewoon af, daarna stopt het en zet de engine de speler uit. Daardoor laat de bridge
 het Cast-apparaat meteen los en keert het scherm direct terug naar zijn eigen
 weergave (zonder de 30 s durende "receiver"-melding).
+Let op: een CastBridge-speler die zijn wachtrij heeft leeggespeeld blijft soms op
+`pause` staan in plaats van op `stop`. Beide tellen als "klaar": de engine zet de
+speler uit en ruimt de sessie op. Zonder dat bleef de sessie met de vlag hangen en
+deed de volgende druk op de knop een harde stop (wachtrij leeg, niets gestart)
+in plaats van opnieuw te beginnen.
 De engine bewaakt dat ook: stop/afknippen en het bijvullen van de wachtrij kunnen
 ekaar niet meer kruisen. Komt er toch een track bij terwijl de stop al wacht (bijv.
 van buiten de engine), dan knipt hij de wachtrij in de volgende ronde opnieuw af
@@ -717,6 +722,10 @@ De engine kent de stand en beslist, dus Homey hoeft geen toestand bij te houden:
 - geen sessie            -> playlist starten            (state: playing)
 - sessie, geen vlag      -> stoppen na dit nummer        (state: stopping_after_track)
 - sessie met die vlag    -> direct alles stoppen         (state: stopped)
+
+Speelt de speler op dat laatste moment niet meer (mode=stop of pause, bijv. omdat
+het laatste nummer al klaar is), dan start dezelfde druk de playlist weer in
+plaats van de wachtrij leeg te gooien. De knop is dus nooit een dode knop.
 
 Elke druk op de fysieke knop stuurt dus dezelfde POST, ongeacht de stand van de
 virtuele schakelaar. De response bevat "state" en "stop_pending" als je de

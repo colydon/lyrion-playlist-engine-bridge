@@ -1653,7 +1653,12 @@ class SessionManager:
             if session.get("stop_after_track"):
                 # "Stop na het huidige nummer": zet de speler uit zodra hij stilstaat,
                 # zodat de bridge het Cast-apparaat direct loslaat.
-                if mode == "stop":
+                # `pause` telt hier ook als klaar: een CastBridge-speler die zijn
+                # wachtrij heeft leeggespeeld blijft soms op pause staan in plaats
+                # van op stop. Zonder deze tak bleef de sessie met de vlag hangen en
+                # deed de volgende druk op de knop een harde stop (wachtrij leeg,
+                # niets gestart) in plaats van opnieuw te beginnen.
+                if mode in {"stop", "pause"}:
                     try:
                         self.lms.power_off(player_id)
                         LOGGER.info(
@@ -2808,6 +2813,36 @@ class SessionManager:
             }
 
         if session.get("stop_after_track"):
+            # Er wacht nog een stop. Speelt de speler nog? Dan is deze druk de
+            # "nu direct stoppen"-actie. Speelt hij niet meer (mode=stop of pause,
+            # bijv. omdat het laatste nummer al klaar is), dan is de stop dus al
+            # afgerond en verwacht de gebruiker dat de knop weer start - een harde
+            # stop zou alleen de wachtrij leeggooien en niets laten horen.
+            try:
+                status = self.lms.status(pid)
+            except RequestError:
+                status = {}
+            mode = str(status.get("mode") or "").lower()
+
+            if mode != "play":
+                target_playlist = playlist_name or session["playlist_name"]
+                LOGGER.info(
+                    "Toggle on %s while a stop was pending but nothing is playing (mode=%s); starting %s again.",
+                    pid,
+                    mode or "unknown",
+                    target_playlist,
+                )
+                self.state_store.stop_session(pid)
+                self._clear_runtime_state(pid)
+                self.start_playlist(target_playlist, player_name, pid)
+                return {
+                    "player_id": pid,
+                    "player_name": player["name"],
+                    "playlist": target_playlist,
+                    "state": "playing",
+                    "stop_pending": False,
+                }
+
             self.hard_stop(pid)
             return {
                 "player_id": pid,

@@ -201,6 +201,60 @@ def main() -> int:
         bad_rejected = True
     check("announce weigert een niet-numeriek track_id", bad_rejected)
 
+    # --- Knopgedrag rond "stoppen na dit nummer" -------------------------------
+    # Een CastBridge-speler die zijn wachtrij heeft leeggespeeld blijft soms op
+    # pause staan. De knop moet dan opnieuw starten, niet hard stoppen.
+    def maak_sessie(player_id: str, stop_flag: bool = False) -> None:
+        conn = sqlite3.connect(TMP / "test_state.db")
+        conn.execute(
+            "insert or replace into sessions (player_id, player_name, playlist_name, started_at, "
+            "initial_count, topup_count, low_watermark, stop_after_track, active) "
+            "values (?, ?, 'DagMix', ?, 8, 4, 2, ?, 1)",
+            (player_id, "Laptop", int(time.time()), 1 if stop_flag else 0),
+        )
+        conn.commit()
+        conn.close()
+
+    gestart = []
+    origineel_start = manager.start_playlist
+
+    def nep_start(playlist_name, player_name, player_id):
+        gestart.append((playlist_name, player_id))
+
+    manager.start_playlist = nep_start
+    try:
+        FakeLms.state["bb:bb"].update({"mode": "pause", "playlist_tracks": 1, "playlist_cur_index": 0})
+        maak_sessie("bb:bb", stop_flag=True)
+        FakeLms.commands.clear()
+        result = manager.toggle_playlist("DagAvondMix", "Laptop", "bb:bb")
+        check("toggle na beeindigde stop start opnieuw", result["state"] == "playing", str(result))
+        check("toggle start dezelfde playlist opnieuw", gestart == [("DagAvondMix", "bb:bb")], str(gestart))
+        check("toggle stuurt geen stop/clear", not any(
+            isinstance(params, list) and params[:1] == ["playlist"] and str(params[1]) in {"stop", "clear"}
+            for _ref, params in FakeLms.commands
+        ), str(FakeLms.commands))
+
+        # Speelt hij nog wel, dan is dezelfde druk een harde stop.
+        gestart.clear()
+        FakeLms.state["bb:bb"].update({"mode": "play"})
+        maak_sessie("bb:bb", stop_flag=True)
+        FakeLms.commands.clear()
+        result = manager.toggle_playlist("DagAvondMix", "Laptop", "bb:bb")
+        check("toggle met vlag en mode=play stopt hard", result["state"] == "stopped", str(result))
+        check("harde stop wist de sessie", manager.state_store.get_session("bb:bb") is None)
+        check("harde stop start niets", gestart == [], str(gestart))
+    finally:
+        manager.start_playlist = origineel_start
+
+    # De onderhoudslus rondt een wachtende stop af zodra de speler op pause staat.
+    FakeLms.state["aa:aa"].update({"mode": "pause", "playlist_tracks": 1, "playlist_cur_index": 0})
+    maak_sessie("aa:aa", stop_flag=True)
+    FakeLms.commands.clear()
+    manager.maintain_sessions()
+    check("onderhoudslus rondt stop op pause af", manager.state_store.get_session("aa:aa") is None)
+    check("onderhoudslus zet de speler uit", ("aa:aa", ["power", "0"]) in FakeLms.commands, str(FakeLms.commands))
+    FakeLms.state["aa:aa"].update({"mode": "stop", "playlist_tracks": 0})
+
     # Kantoor gaat spelen, Laptop stopt: nu moet Kantoor gekozen worden.
     FakeLms.state["aa:aa"].update({"mode": "play", "playlist_tracks": 4})
     FakeLms.state["bb:bb"].update({"mode": "stop"})
