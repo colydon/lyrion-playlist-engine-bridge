@@ -84,6 +84,29 @@ SINTERKLAAS SCHEDULE (local LMS time)
 On Dec 5 the Sinterklaas tracks are also allowed without a rating, because all
 19 of them are unrated and would otherwise never be selected at all.
 
+Let op: dat laatste doet de SQL, maar de engine heeft zijn eigen ratingvloer
+(`skip_rules` -> `min_rating_stars` 2,0). Zonder uitzondering gooit de engine de
+ongerateerde Sinterklaasnummers daarna alsnog weg (gebeurde op 5 december 2026:
+de SQL leverde alle 19 nummers als kandidaat, de engine koos er geen enkele).
+Daarom staat in de config:
+
+    "genre_rules": {
+      "Sinterklaas": {
+        "exempt_from_min_rating": true,
+        "exempt_from_tempo_rules": true
+      }
+    }
+
+- exempt_from_min_rating: laat het genre langs de ratingvloer van de engine
+  (2 sterren); zonder dit zijn de 19 onbeoordeelde nummers onzichtbaar.
+- exempt_from_tempo_rules: laat het genre ook langs de tempo-regel van de
+  AvondMix (geen fast/very fast, geen BPM >= 135 zonder TEMPO-tag); anders
+  deden 's avonds maar 8 van de 19 nummers mee.
+
+De datumgrens blijft in de SQL; de engine laat het genre alleen langs die twee
+regels. Gemeten op de live bibliotheek (5 dec 2026): DagMix 33,5% Sinterklaas,
+AvondMix 25,5%.
+
 NIEUWJAAR (genre NewYear, local LMS time)
 - 1 januari: eigen pool in DagMix (8%) en AvondMix (10%), dus ongeveer 1
   Nieuwjaarsnummer per uur
@@ -658,6 +681,33 @@ De engine kent de stand en beslist, dus Homey hoeft geen toestand bij te houden:
 Elke druk op de fysieke knop stuurt dus dezelfde POST, ongeacht de stand van de
 virtuele schakelaar. De response bevat "state" en "stop_pending" als je de
 schakelaar wilt bijwerken; de knopflow hoeft er niets mee te doen.
+
+AANKONDIGING OP ALLE SPELENDE SPELERS
+    POST http://192.168.0.54:8787/api/announce
+    Header: X-API-Key: <token>
+    Body: {"track_id": 5263}
+
+Eén verzoek voor alle spelers tegelijk: de engine zet dat nummer als VOLGENDE in
+de wachtrij van elke speler die nu echt afspeelt (mode=play). Spelers die uit
+staan, gepauzeerd zijn of niet verbonden zijn worden overgeslagen - die gaan dus
+niet aan van een aankondiging.
+
+Response:
+    {"ok":true,"track_id":5263,"title":"Omroepbericht",
+     "inserted":[{"player_name":"Kantoor","player_id":"..."}],
+     "skipped":[{"player_name":"Laptop","player_id":"...","reason":"offline"}],
+     "failed":[]}
+
+Redenen in "skipped": offline, mode=stop, mode=pause. Een onbekend track_id geeft
+HTTP 404 met de melding dat het nummer niet in de LMS-bibliotheek staat.
+Beperken tot één speler of kamer kan ook:
+    {"track_id":5263,"player_name":"Kantoor"}
+    {"track_id":5263,"room":"Slaapkamer"}
+
+In Homey dus één HTTP-request-kaartje voor de hele aankondiging in plaats van per
+speler een eigen kaartje. Het track_id vind je in LMS bij de nummergegevens.
+Let op: staan spelers in LMS gesynchroniseerd, dan kan de groep de wachtrij alsnog
+op elkaar afstemmen; de engine zet het nummer per speler in de wachtrij.
 
 SNELHEID VAN EEN START
 De engine logt per start één regel met de opbouw:

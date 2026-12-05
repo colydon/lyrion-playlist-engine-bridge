@@ -366,6 +366,14 @@ class EngineConfig:
         - max_in_queue (default 0 = onbeperkt): hoeveel nummers met dit genre
           er tegelijk in de wachtrij mogen staan. Zo komen twee Nieuwjaars-
           nummers nooit achter elkaar.
+        - exempt_from_min_rating (default false): dit genre mag de
+          `min_rating_stars`-regel negeren. Nodig voor Sinterklaas: de SQL
+          staat die nummers op 5 december toe ook al zijn ze onbeoordeeld,
+          maar de ratingregel van de engine gooide ze daarna alsnog weg.
+        - exempt_from_tempo_rules (default false): dit genre mag ook de
+          tempo-regel van de avondmix negeren (geen fast/very fast, en geen
+          BPM >= 135 zonder TEMPO-tag). Op sinterklaasavond moeten die
+          nummers gewoon mee kunnen doen.
         """
         rules: Dict[str, Dict[str, Any]] = {}
         if not isinstance(raw_rules, dict):
@@ -378,11 +386,20 @@ class EngineConfig:
             if isinstance(raw_rule, dict):
                 exempt = bool(raw_rule.get("exempt_from_history", True))
                 max_in_queue = cls._parse_optional_int(raw_rule.get("max_in_queue")) or 0
+                exempt_rating = bool(raw_rule.get("exempt_from_min_rating", False))
+                exempt_tempo = bool(raw_rule.get("exempt_from_tempo_rules", False))
             else:
                 # Korte vorm: alleen een boolean of een getal.
                 exempt = bool(raw_rule) if isinstance(raw_rule, bool) else True
                 max_in_queue = 0 if isinstance(raw_rule, bool) else (cls._parse_optional_int(raw_rule) or 0)
-            rules[key] = {"exempt_from_history": exempt, "max_in_queue": max_in_queue}
+                exempt_rating = False
+                exempt_tempo = False
+            rules[key] = {
+                "exempt_from_history": exempt,
+                "max_in_queue": max_in_queue,
+                "exempt_from_min_rating": exempt_rating,
+                "exempt_from_tempo_rules": exempt_tempo,
+            }
         return rules
 
     @staticmethod
@@ -744,6 +761,10 @@ class LmsClient:
             return
         self._request(player_id, ["playlistcontrol", "cmd:add", "track_id:" + ",".join(str(i) for i in ids)])
 
+    def insert_track(self, player_id: str, track_id: int) -> None:
+        """Zet één track direct ná het huidige nummer (LMS: cmd:insert)."""
+        self._request(player_id, ["playlistcontrol", "cmd:insert", f"track_id:{int(track_id)}"])
+
     def play_index(self, player_id: str, index: int) -> None:
         self._request(player_id, ["playlist", "index", max(0, int(index))])
 
@@ -801,6 +822,20 @@ class TrackSelector:
         connection.row_factory = sqlite3.Row
         connection.execute("attach database ? as persist", (str(self.config.persist_db),))
         return connection
+
+    def track_title(self, track_id: int) -> Optional[str]:
+        """Titel van één track, of None als het id niet (meer) bestaat."""
+        try:
+            wanted = int(track_id)
+        except (TypeError, ValueError):
+            return None
+        with self._connect() as connection:
+            row = connection.execute(
+                "select title from tracks where id = ? and audio = 1", (wanted,)
+            ).fetchone()
+        if row is None or row[0] is None:
+            return None
+        return str(row[0]).strip() or None
 
     def _prepare_sql(self, sql_text: str, player_id: str, limit: int) -> str:
         prepared = flatten_sql(sql_text)
@@ -927,6 +962,11 @@ class TrackSelector:
                     return False
 
             if kind == "min_rating_stars":
+                # Sommige genres zijn uitgezonderd van de ratingvloer (bijv.
+                # Sinterklaas: alle 19 nummers zijn onbeoordeeld). De SQL
+                # bepaalt zelf wanneer zo'n genre mag meedoen.
+                if self._genre_rule_flag(track, "exempt_from_min_rating"):
+                    continue
                 minimum_stars = float(rule.get("value", 0))
                 minimum_rating = int(minimum_stars * 20)
                 rating = int(track.get("rating", 0) or 0)
@@ -937,8 +977,12 @@ class TrackSelector:
 
         return True
 
-    @staticmethod
-    def _passes_playlist_tempo_rules(resolved_playlist_id: str, track: Dict[str, Any]) -> bool:
+    def _passes_playlist_tempo_rules(self, resolved_playlist_id: str, track: Dict[str, Any]) -> bool:
+        # Sommige genres (bijv. Sinterklaas op 5 december) mogen de tempo-regel
+        # van de avondmix negeren; de SQL bepaalt wanneer ze Ã¼berhaupt mogen.
+        if self._genre_rule_flag(track, "exempt_from_tempo_rules"):
+            return True
+
         tempo_has_tag = bool(track.get("tempo_has_tag", False))
         tempo_is_fast = bool(track.get("tempo_is_fast", False))
         tempo_is_very_fast = bool(track.get("tempo_is_very_fast", False))
@@ -969,6 +1013,16 @@ class TrackSelector:
             if rule is not None:
                 return rule
         return None
+
+    def _genre_rule_flag(self, track: Dict[str, Any], flag: str) -> bool:
+        """True als één van de genres van dit nummer `flag` op true heeft staan."""
+        if not self.config.genre_rules:
+            return False
+        for genre_key in self._track_genre_keys(track):
+            rule = self.config.genre_rules.get(genre_key)
+            if rule and rule.get(flag):
+                return True
+        return False
 
     @staticmethod
     def _track_genre_keys(track: Dict[str, Any]) -> List[str]:
@@ -2625,6 +2679,95 @@ class SessionManager:
         payload.update(self._mixer_payload(status))
         return payload
 
+    def announce_track(
+        self,
+        track_id: Any,
+        player_name: Optional[str] = None,
+        room: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Zet één nummer als *volgende* in de wachtrij van elke spelende speler.
+
+        Bedoeld voor omroepen/notificaties: Homey stuurt één verzoek naar de
+        engine in plaats van per speler een eigen flow met een LMS-insert.
+
+        - Alleen spelers die op dit moment echt afspelen (mode=play) krijgen het
+          nummer; stilstaande, gepauzeerde en offline spelers worden overgeslagen
+          en staan met een reden in `skipped`.
+        - Zonder `player_name`/`room` gaat het naar álle spelende spelers; met
+          één van beide alleen naar die speler/kamer.
+        - Het nummer wordt niet gepland als het track_id onbekend is (404).
+        """
+        try:
+            wanted = int(track_id)
+        except (TypeError, ValueError):
+            raise RequestError("track_id moet een getal zijn.")
+        if wanted <= 0:
+            raise RequestError("track_id moet een positief getal zijn.")
+
+        title = self.selector.track_title(wanted)
+        if not title:
+            raise RequestError(f"Onbekend track_id: {wanted}", HTTPStatus.NOT_FOUND)
+
+        if room:
+            player = self._resolve_zone(room=room)["player"]
+            players = [player]
+        elif player_name:
+            players = [self.lms.resolve_player(player_name, None)]
+        else:
+            players = self.lms.list_players()
+
+        inserted: List[Dict[str, Any]] = []
+        skipped: List[Dict[str, Any]] = []
+        failed: List[Dict[str, Any]] = []
+
+        for player in players:
+            pid = str(player.get("playerid") or "")
+            name = str(player.get("name") or pid)
+            if not pid:
+                skipped.append({"player_name": name or None, "player_id": None, "reason": "offline"})
+                continue
+
+            connected = player.get("connected")
+            if connected is not None and int(connected) == 0:
+                skipped.append({"player_name": name, "player_id": pid, "reason": "offline"})
+                continue
+
+            try:
+                status = self.lms.status(pid)
+            except RequestError as exc:
+                skipped.append({"player_name": name, "player_id": pid, "reason": f"status: {exc}"})
+                continue
+
+            mode = str(status.get("mode") or "").lower()
+            if mode != "play":
+                skipped.append({"player_name": name, "player_id": pid, "reason": f"mode={mode or 'unknown'}"})
+                continue
+
+            try:
+                self.lms.insert_track(pid, wanted)
+            except RequestError as exc:
+                failed.append({"player_name": name, "player_id": pid, "error": str(exc)})
+                continue
+
+            inserted.append({"player_name": name, "player_id": pid})
+
+        LOGGER.info(
+            "Announcement track %s (%s): %d inserted, %d skipped, %d failed",
+            wanted,
+            title,
+            len(inserted),
+            len(skipped),
+            len(failed),
+        )
+        return {
+            "ok": True,
+            "track_id": wanted,
+            "title": title,
+            "inserted": inserted,
+            "skipped": skipped,
+            "failed": failed,
+        }
+
     def toggle_playlist(
         self,
         playlist_name: Optional[str],
@@ -2913,6 +3056,17 @@ class PlaylistApiHandler(BaseHTTPRequestHandler):
                     room,
                 )
                 result = self.engine.session_manager.toggle_playlist(playlist, player_name, player_id, room)
+                json_response(self, HTTPStatus.OK, result)
+                return
+
+            if route == "/api/announce":
+                track_id = self._param(payload, query, "track_id", required=True)
+                player_name = self._param(payload, query, "player_name")
+                room = self._param(payload, query, "room")
+                LOGGER.info(
+                    "Announce request: track_id=%s player_name=%s room=%s", track_id, player_name, room
+                )
+                result = self.engine.session_manager.announce_track(track_id, player_name, room)
                 json_response(self, HTTPStatus.OK, result)
                 return
 

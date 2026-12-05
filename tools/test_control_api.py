@@ -4,6 +4,7 @@ Draaien vanaf de repo-root:  python3 tools/test_control_api.py
 Schrijft alleen tijdelijke bestanden in .tmp/ (gitignored).
 """
 import json
+import sqlite3
 import sys
 import threading
 import time
@@ -79,12 +80,29 @@ class FakeLms(BaseHTTPRequestHandler):
 
 
 def build_engine(port: int) -> pe.PlaylistEngineApp:
+    library_db = TMP / "test_library.db"
+    if library_db.exists():
+        library_db.unlink()
+    library = sqlite3.connect(library_db)
+    library.executescript(
+        """
+        create table tracks (id integer primary key, title text, audio integer);
+        insert into tracks (id, title, audio) values (4242, 'Omroepbericht', 1);
+        """
+    )
+    library.commit()
+    library.close()
+
     config_path = TMP / "test_engine_config.json"
     config_path.write_text(
         json.dumps(
             {
                 "api": {"host": "127.0.0.1", "port": 0, "token": "x"},
-                "lms": {"base_url": f"http://127.0.0.1:{port}"},
+                "lms": {
+                    "base_url": f"http://127.0.0.1:{port}",
+                    "library_db": str(library_db),
+                    "persist_db": str(TMP / "test_persist.db"),
+                },
                 "engine": {
                     "playlists_dir": str(REPO),
                     "auto_discover_playlists": False,
@@ -146,6 +164,42 @@ def main() -> int:
     result = manager.control_player("next", room="Kantoor")
     check("next -> index +1", FakeLms.state["bb:bb"]["playlist_cur_index"] == before + 1, str(FakeLms.state["bb:bb"]["playlist_cur_index"]))
     check("next markeert remote skip", "bb:bb" in manager._expected_skip_until)
+
+    # Aankondiging: één verzoek, alleen op spelende spelers.
+    FakeLms.state["aa:aa"]["mode"] = "stop"
+    FakeLms.state["bb:bb"]["mode"] = "play"
+    FakeLms.commands.clear()
+    announcement = manager.announce_track(4242)
+    check(
+        "announce zet het nummer op de spelende speler",
+        [item["player_id"] for item in announcement["inserted"]] == ["bb:bb"],
+        str(announcement["inserted"]),
+    )
+    check(
+        "announce slaat de stilstaande speler over",
+        [item["player_id"] for item in announcement["skipped"]] == ["aa:aa"],
+        str(announcement["skipped"]),
+    )
+    check(
+        "announce gebruikt playlistcontrol cmd:insert",
+        ("bb:bb", ["playlistcontrol", "cmd:insert", "track_id:4242"]) in FakeLms.commands,
+        str(FakeLms.commands),
+    )
+    check("announce geeft de titel terug", announcement["title"] == "Omroepbericht", str(announcement["title"]))
+
+    try:
+        manager.announce_track(999999)
+        unknown_rejected = False
+    except pe.RequestError as exc:
+        unknown_rejected = exc.status == 404
+    check("announce weigert een onbekend track_id", unknown_rejected)
+
+    try:
+        manager.announce_track("geen-nummer")
+        bad_rejected = False
+    except pe.RequestError:
+        bad_rejected = True
+    check("announce weigert een niet-numeriek track_id", bad_rejected)
 
     # Kantoor gaat spelen, Laptop stopt: nu moet Kantoor gekozen worden.
     FakeLms.state["aa:aa"].update({"mode": "play", "playlist_tracks": 4})
@@ -279,6 +333,13 @@ def check_http(app) -> None:
 
     empty_zone = json.loads(call("/api/zone?room=Zolder"))
     check("/api/zone zonder leden", empty_zone["online"] is False, str(empty_zone))
+
+    announcement = json.loads(call("/api/announce?track_id=4242"))
+    check(
+        "/api/announce via query",
+        announcement["ok"] is True and announcement["track_id"] == 4242,
+        str(announcement),
+    )
 
     try:
         call("/api/zone?room=Kantoor", token=False)

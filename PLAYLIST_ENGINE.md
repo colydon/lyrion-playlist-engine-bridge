@@ -320,6 +320,32 @@ Homey recommendation:
 - Make one Advanced Flow that first chooses a player and then posts the corresponding `player_name`.
 - Keep the playlist id stable, for example `DagMix`, even if the title shown in LMS changes later.
 
+**Announcement on every playing player**
+
+```text
+POST /api/announce
+Header: X-API-Key: <token>
+Body: {"track_id": 5263}
+```
+
+One request for all players: the engine inserts the track as the **next** item in the
+queue of every player that is actually playing (`mode=play`). Players that are off,
+paused or not connected to LMS are skipped, so an announcement never wakes a room up.
+Optional `player_name` or `room` limits it to one player or room.
+
+Response:
+
+```json
+{"ok": true, "track_id": 5263, "title": "Omroepbericht",
+ "inserted": [{"player_name": "Kantoor", "player_id": "..."}],
+ "skipped": [{"player_name": "Laptop", "player_id": "...", "reason": "offline"}],
+ "failed": []}
+```
+
+`reason` is `offline`, `mode=stop` or `mode=pause`. An unknown `track_id` returns 404 so a
+typo in the Flow is visible immediately. In Homey this replaces one HTTP card per player
+with a single card.
+
 **Room controls: volume, mute and transport**
 One Stream Deck key or remote button per action; the engine picks the player itself.
 Useful when a room has more than one player (for example a Cast speaker and a

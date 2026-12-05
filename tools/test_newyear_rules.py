@@ -307,7 +307,10 @@ def test_engine_genre_rules(library_db: Path, persist_db: Path) -> None:
                 "lms": {"base_url": "http://127.0.0.1:9000", "library_db": str(library_db), "persist_db": str(persist_db)},
                 "engine": {"playlists_dir": str(playlists_dir), "auto_discover_playlists": True, "state_db": str(TMP / "state.db")},
                 "playlists": {"DagMix": {"sql_file": "DagMix.sql", "initial_count": 20, "topup_count": 10}},
-                "genre_rules": {"NewYear": {"exempt_from_history": True, "max_in_queue": 1}},
+                "genre_rules": {
+                    "NewYear": {"exempt_from_history": True, "max_in_queue": 1},
+                    "Sinterklaas": {"exempt_from_min_rating": True},
+                },
             }
         ),
         encoding="utf-8",
@@ -315,8 +318,21 @@ def test_engine_genre_rules(library_db: Path, persist_db: Path) -> None:
     config = pe.EngineConfig.load(config_path)
     check(config.genre_rules.get("newyear", {}).get("max_in_queue") == 1, "config: genre_rules niet geparsed")
     check(
-        pe.EngineConfig._parse_genre_rules({"New Year": 0})["newyear"] == {"exempt_from_history": True, "max_in_queue": 0},
+        pe.EngineConfig._parse_genre_rules({"New Year": 0})["newyear"]
+        == {
+            "exempt_from_history": True,
+            "max_in_queue": 0,
+            "exempt_from_min_rating": False,
+            "exempt_from_tempo_rules": False,
+        },
         "config: korte vorm van genre_rules niet ondersteund",
+    )
+    check(
+        pe.EngineConfig._parse_genre_rules({"Sinterklaas": {"exempt_from_min_rating": True}})["sinterklaas"][
+            "exempt_from_min_rating"
+        ]
+        is True,
+        "config: exempt_from_min_rating niet geparsed",
     )
 
     state_db = TMP / "state.db"
@@ -328,13 +344,43 @@ def test_engine_genre_rules(library_db: Path, persist_db: Path) -> None:
 
     # Genre Hits wint ook in de engine van een exclude_genre-regel.
     with_skip = dataclasses.replace(
-        config, skip_rules=[{"kind": "exclude_genre", "value": "Karaoke", "enabled": True}]
+        config,
+        skip_rules=[
+            {"kind": "exclude_genre", "value": "Karaoke", "enabled": True},
+            {"kind": "min_rating_stars", "value": 2.0, "enabled": True},
+        ],
+        genre_rules=pe.EngineConfig._parse_genre_rules(
+            {"Sinterklaas": {"exempt_from_min_rating": True, "exempt_from_tempo_rules": True}}
+        ),
     )
     skip_selector = pe.TrackSelector(with_skip, store)
     check(skip_selector._passes_skip_rules({"genres": ["Karaoke"], "rating": 100}) is False,
           "engine: Karaoke wordt niet geweerd")
     check(skip_selector._passes_skip_rules({"genres": ["Karaoke", "Hits"], "rating": 100}) is True,
           "engine: hit met Karaoke wordt nog steeds geweerd")
+    # Sinterklaas: de SQL staat ongerateerde nummers op 5 december toe, dus de
+    # ratingregel van de engine mag ze niet alsnog weggooien.
+    check(skip_selector._passes_skip_rules({"genres": ["Sinterklaas"], "rating": 0}) is True,
+          "engine: ongerateerd Sinterklaasnummer wordt weggefilterd")
+    check(skip_selector._passes_skip_rules({"genres": ["Sinterklaas", "Kerst"], "rating": 0}) is True,
+          "engine: Sinterklaas+Kerst zonder rating wordt weggefilterd")
+    check(skip_selector._passes_skip_rules({"genres": ["Hits"], "rating": 0}) is False,
+          "engine: ongerateerd nummer zonder uitzondering komt er wel door")
+    check(skip_selector._passes_skip_rules({"genres": [], "rating": 0}) is False,
+          "engine: ongerateerd nummer zonder genre komt er wel door")
+    check(skip_selector._passes_skip_rules({"genres": ["Sinterklaas", "Karaoke"], "rating": 0}) is False,
+          "engine: genre-uitsluiting vervalt door de rating-uitzondering")
+
+    # Avondmix-temporegel: bpm >= 135 zonder TEMPO-tag valt af, behalve voor
+    # een genre met exempt_from_tempo_rules.
+    fast_untagged = {"genres": ["Geen genre"], "tempo_has_tag": False, "bpm": 150, "rating": 80}
+    sinter_fast = {"genres": ["Sinterklaas"], "tempo_has_tag": False, "bpm": 150, "rating": 0}
+    check(skip_selector._passes_playlist_tempo_rules("AvondMix", fast_untagged) is False,
+          "engine: AvondMix laat een snelle ongetagde track door")
+    check(skip_selector._passes_playlist_tempo_rules("AvondMix", sinter_fast) is True,
+          "engine: Sinterklaas wordt in AvondMix nog steeds door de temporegel geweerd")
+    check(skip_selector._passes_playlist_tempo_rules("DagMix", sinter_fast) is True,
+          "engine: DagMix-temporegel blokkeert Sinterklaas")
 
     first = selector.choose_tracks("DagMix", player, 20, [])
     newyear_first = [track["id"] for track in first if track["id"] in (100, 101)]

@@ -224,6 +224,10 @@
     "NewYear": {
       "exempt_from_history": true,
       "max_in_queue": 1
+    },
+    "Sinterklaas": {
+      "exempt_from_min_rating": true,
+      "exempt_from_tempo_rules": true
     }
   }
 }
