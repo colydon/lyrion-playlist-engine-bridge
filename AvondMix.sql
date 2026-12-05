@@ -8,7 +8,7 @@
 -- Rustiger profiel voor de avond.
 --
 -- Sinterklaas schedule (local LMS time):
--- Dec 5 only: 33% Sinterklaas
+-- Dec 5 only: 50% Sinterklaas in the evening (DagMix uses 20% during the day)
 -- All other days: 0% Sinterklaas
 --
 -- Christmas schedule (local LMS time):
@@ -64,7 +64,7 @@ with
 settings as (
     select
         case
-            when strftime('%m-%d', 'now', 'localtime') = '12-05' then 0.33
+            when strftime('%m-%d', 'now', 'localtime') = '12-05' then 0.50
             else 0.00
         end as sinterklaas_share,
         case
@@ -87,6 +87,13 @@ settings as (
             else 0.00
         end as newyear_share,
         1800 as newyear_gap_seconds,
+        -- Sinterklaas: normaal één keer per 24 uur, maar op 5 december zijn er
+        -- maar 19 nummers en is het aandeel 's avonds 50%; met een afstand van
+        -- 90 minuten mogen ze terugkomen in plaats van na een paar uur op te zijn.
+        case
+            when strftime('%m-%d', 'now', 'localtime') = '12-05' then 5400
+            else 86400
+        end as sinterklaas_gap_seconds,
         -- Genre-rem: hoe ver terugkijken, en hoe zwaar de rem per groep weegt.
         -- Een langere periode = rustiger correctie; een hogere sterkte = de
         -- groep zakt sneller weg na een paar nummers.
@@ -177,6 +184,7 @@ base_eligible as (
         s.christmas_share,
         s.newyear_share,
         s.newyear_gap_seconds,
+        s.sinterklaas_gap_seconds,
         case
             when coalesce(tf.is_slow, 0) = 1 then 'Slow'
             when coalesce(tf.is_very_slow, 0) = 1 then 'Very Slow'
@@ -282,14 +290,25 @@ base_eligible as (
         and dph.id is null
         and (coalesce(gf.is_party, 0) = 0 or coalesce(gf.is_hit, 0) = 1)
         and (coalesce(gf.is_fout, 0) = 0 or coalesce(gf.is_hit, 0) = 1)
-        and not (coalesce(tf.is_fast, 0) = 1 or coalesce(tf.is_very_fast, 0) = 1)
-        and not (
-            coalesce(tf.is_slow, 0) = 0
-            and coalesce(tf.is_very_slow, 0) = 0
-            and coalesce(tf.is_moderate, 0) = 0
-            and coalesce(tf.is_fast, 0) = 0
-            and coalesce(tf.is_very_fast, 0) = 0
-            and coalesce(t.bpm, 0) >= 135
+        -- Tempo: in de avond geen snelle nummers. Sinterklaas is de
+        -- uitzondering op 5 december (sinterklaas_share > 0): die nummers
+        -- hebben geen TEMPO-tag maar wel een hoge BPM, en op pakjesavond
+        -- moeten ze gewoon mee kunnen doen. Zonder deze uitzondering bleven
+        -- er 's avonds maar 9 van de 19 over.
+        and (
+            not (coalesce(tf.is_fast, 0) = 1 or coalesce(tf.is_very_fast, 0) = 1)
+            or (s.sinterklaas_share > 0 and coalesce(gf.is_sinterklaas, 0) = 1)
+        )
+        and (
+            not (
+                coalesce(tf.is_slow, 0) = 0
+                and coalesce(tf.is_very_slow, 0) = 0
+                and coalesce(tf.is_moderate, 0) = 0
+                and coalesce(tf.is_fast, 0) = 0
+                and coalesce(tf.is_very_fast, 0) = 0
+                and coalesce(t.bpm, 0) >= 135
+            )
+            or (s.sinterklaas_share > 0 and coalesce(gf.is_sinterklaas, 0) = 1)
         )
         and (
             s.christmas_share > 0
@@ -343,7 +362,7 @@ eligible as (
             -- Nieuwjaar: vangnet van een half uur; de rotatie en de
             -- minimumafstand in het where-blok doen het echte werk.
             when is_newyear = 1 and newyear_share > 0 then last_played is null or last_played < (cast(strftime('%s', 'now') as integer) - newyear_gap_seconds)
-            when is_sinterklaas = 1 then last_played is null or last_played < (cast(strftime('%s', 'now') as integer) - 86400)
+            when is_sinterklaas = 1 then last_played is null or last_played < (cast(strftime('%s', 'now') as integer) - sinterklaas_gap_seconds)
             when is_christmas = 1 then last_played is null or last_played < (cast(strftime('%s', 'now') as integer) - tier_cooldown)
             -- Oldies zijn in de avond juist welkom: korte pauze in plaats van de
             -- lange dagpauze uit DagMix.

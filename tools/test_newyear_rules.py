@@ -84,6 +84,7 @@ def build_database() -> tuple:
         [
             (1, "Hits"), (2, "Kerst"), (3, "NewYear"), (4, "Oldies"), (5, "Party"),
             (6, "Summer"), (7, "Spaans"), (8, "Nederlandstalig"), (9, "Love"),
+            (10, "Sinterklaas"),
         ],
     )
 
@@ -102,9 +103,11 @@ def build_database() -> tuple:
             (102, "Last Christmas", "file:///102.mp3", "md5-102", 240.0, 118, 1985, 1, 32),
             # 103: hit die ook Kerst is -> moet buiten december gewoon mee mogen.
             (103, "Kersthit", "file:///103.mp3", "md5-103", 200.0, 128, 2024, 1, 33),
+            # 104: sinterklaasnummer, ongerateerd (zoals alle 19 in de echte DB).
+            (104, "Sinterklaaslied", "file:///104.mp3", "md5-104", 200.0, 120, 2024, 1, 34),
         ]
     )
-    genres.extend([(100, 3), (101, 3), (101, 2), (102, 2), (103, 2), (103, 1)])
+    genres.extend([(100, 3), (101, 3), (101, 2), (102, 2), (103, 2), (103, 1), (104, 10)])
     library.executemany(
         "insert into tracks (id, title, url, urlmd5, secs, bpm, year, audio, primary_artist) "
         "values (?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -113,7 +116,7 @@ def build_database() -> tuple:
     library.executemany("insert into genre_track (track, genre) values (?, ?)", genres)
     library.executemany(
         "insert into contributor_track (track, contributor) values (?, ?)",
-        [(100, 30), (101, 31), (102, 32), (103, 33)],
+        [(100, 30), (101, 31), (102, 32), (103, 33), (104, 34)],
     )
     library.commit()
     library.close()
@@ -135,6 +138,8 @@ def build_database() -> tuple:
             ("md5-101", 100, 0, None),
             ("md5-102", 100, 0, None),
             ("md5-103", 100, 0, None),
+            # Ongerateerd, net als de echte sinterklaasnummers.
+            ("md5-104", 0, 0, None),
         ]
     )
     persist.executemany(
@@ -293,6 +298,48 @@ def test_christmas_schedule(connection: sqlite3.Connection) -> None:
             )
 
 
+def test_sinterklaas_schedule(connection: sqlite3.Connection, persist_db: Path) -> None:
+    """5 december: 20% overdag, 50% 's avonds, en na 90 min mag een nummer terug."""
+    # Aandeel direct uit de SQL (deterministisch).
+    expected = {"12-04": 0.00, "12-05": 0.20, "12-06": 0.00}
+    for day, share in expected.items():
+        text = sql_for("DagMix", day)
+        head = text.split("genre_flags as (")[0].strip().rstrip(",").strip()
+        actual = float(connection.execute(head + " select sinterklaas_share from settings").fetchone()[0])
+        check(abs(actual - share) < 1e-9, f"DagMix op {day}: sinterklaasaandeel {actual}, verwacht {share}")
+    for day, share in {"12-04": 0.00, "12-05": 0.50}.items():
+        text = sql_for("AvondMix", day)
+        head = text.split("genre_flags as (")[0].strip().rstrip(",").strip()
+        actual = float(connection.execute(head + " select sinterklaas_share from settings").fetchone()[0])
+        check(abs(actual - share) < 1e-9, f"AvondMix op {day}: sinterklaasaandeel {actual}, verwacht {share}")
+
+    # Buiten 5 december doet het nummer niet mee, ook al is het ongerateerd.
+    for playlist in ("DagMix", "AvondMix"):
+        set_last_played(persist_db, "md5-104", None)
+        seen = {run_sample(connection, sql_for(playlist, "12-04")) for _ in range(120)}
+        check(104 not in seen, f"{playlist} op 4 dec: sinterklaasnummer 104 speelde mee")
+
+    # Op 5 december: ongerateerd sinterklaasnummer mag mee.
+    for playlist in ("DagMix", "AvondMix"):
+        sql = sql_for(playlist, "12-05")
+        chosen = sum(1 for _ in range(150) if run_sample(connection, sql) == 104)
+        check(chosen > 0, f"{playlist} op 5 dec: sinterklaasnummer 104 nooit gekozen")
+
+    # 4 uur geleden gespeeld -> mag op 5 december terugkomen (afstand 90 min).
+    now = int(time.time())
+    set_last_played(persist_db, "md5-104", now - 4 * 3600)
+    sql = sql_for("AvondMix", "12-05")
+    chosen = sum(1 for _ in range(150) if run_sample(connection, sql) == 104)
+    check(chosen > 0, "AvondMix op 5 dec: nummer van 4 uur geleden komt niet terug")
+
+    # 20 minuten geleden gespeeld -> nog even wachten.
+    set_last_played(persist_db, "md5-104", now - 20 * 60)
+    seen = {run_sample(connection, sql) for _ in range(150)}
+    check(104 not in seen, "AvondMix op 5 dec: nummer van 20 minuten geleden speelt alweer mee")
+
+    set_last_played(persist_db, "md5-104", None)
+
+
 def test_engine_genre_rules(library_db: Path, persist_db: Path) -> None:
     """Engine: herhaling binnen een sessie + maximaal één in de wachtrij."""
     playlists_dir = TMP / "playlists"
@@ -429,10 +476,11 @@ def main() -> int:
     test_hits_priority(connection)
     test_christmas_schedule(connection)
     test_newyear_rotation(connection, persist_db)
+    test_sinterklaas_schedule(connection, persist_db)
 
     # Alle SQL-bestanden moeten in elk geval uitvoerbaar zijn.
     for sql_path in sorted(REPO.glob("*.sql")):
-        for day in ("11-22", "12-20", "01-01"):
+        for day in ("11-22", "12-20", "01-01", "12-05"):
             try:
                 connection.execute(sql_for(sql_path.stem, day) + " limit 1").fetchall()
             except sqlite3.Error as exc:

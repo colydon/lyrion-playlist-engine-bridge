@@ -78,8 +78,14 @@ is een kans per selectie, geen quotum per uur: op een dag met 15% komt er
 gemiddeld ongeveer 1 op de 7 nummers uit de kerstpool.
 
 SINTERKLAAS SCHEDULE (local LMS time)
-- Dec 5: 33%
+- Dec 5: 20% in DagMix (07:00-18:00) en 50% in AvondMix (18:00-07:00)
 - all other days: 0%
+
+Het aandeel is een kans per selectie, geen quotum per uur. Er zijn maar 19
+Sinterklaasnummers en die mogen elkaar normaal pas na 24 uur weer tegenkomen;
+op 5 december is die afstand 90 minuten (`sinterklaas_gap_seconds` in de
+`settings`-CTE van DagMix.sql en AvondMix.sql), anders waren ze na een paar uur
+op en bleef er 's avonds niets over.
 
 On Dec 5 the Sinterklaas tracks are also allowed without a rating, because all
 19 of them are unrated and would otherwise never be selected at all.
@@ -100,15 +106,14 @@ Daarom staat in de config:
 - exempt_from_min_rating: laat het genre langs de ratingvloer van de engine
   (2 sterren); zonder dit zijn de 19 onbeoordeelde nummers onzichtbaar.
 - exempt_from_tempo_rules: laat het genre ook langs de tempo-regel van de
-  AvondMix (geen fast/very fast, geen BPM >= 135 zonder TEMPO-tag); anders
-  deden 's avonds maar 8 van de 19 nummers mee.
+  engine voor de AvondMix (geen fast/very fast, geen BPM >= 135 zonder
+  TEMPO-tag). Dezelfde uitzondering staat in AvondMix.sql zelf bij de twee
+tempo-uitsluitingen; zonder die twee bleven er 's avonds maar 9 van de 19
+nummers over (de rest heeft bpm 135-158 en geen TEMPO-tag).
 
 De datumgrens blijft in de SQL; de engine laat het genre alleen langs die twee
-regels. Gemeten op de live bibliotheek (5 dec 2026): DagMix 33,5% Sinterklaas,
-AvondMix 25,5%.
-
-NIEUWJAAR (genre NewYear, local LMS time)
-- 1 januari: eigen pool in DagMix (8%) en AvondMix (10%), dus ongeveer 1
+regels. Gemeten op de live bibliotheek (5 dec 2026, per selectie 8 of 4 nummers):
+DagMix 19-22% Sinterklaas, AvondMix 51-53%.
   Nieuwjaarsnummer per uur
 - alle andere dagen: 0%
 - een nummer dat naast NewYear ook Kerst heeft, volgt gewoon de kerstregels en

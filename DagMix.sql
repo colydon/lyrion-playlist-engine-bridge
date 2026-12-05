@@ -14,7 +14,7 @@
 -- Uses TEMPO only to exclude tracks tagged as Very Fast.
 --
 -- Sinterklaas schedule (local LMS time):
--- Dec 5 only: 33% Sinterklaas
+-- Dec 5 only: 20% Sinterklaas during the day (AvondMix uses 50%)
 -- All other days: 0% Sinterklaas
 --
 -- Christmas schedule (local LMS time):
@@ -66,7 +66,7 @@ with
 settings as (
     select
         case
-            when strftime('%m-%d', 'now', 'localtime') = '12-05' then 0.33
+            when strftime('%m-%d', 'now', 'localtime') = '12-05' then 0.20
             else 0.00
         end as sinterklaas_share,
         case
@@ -88,7 +88,15 @@ settings as (
             when strftime('%m-%d', 'now', 'localtime') = '01-01' then 0.10
             else 0.00
         end as newyear_share,
-        1800 as newyear_gap_seconds
+        1800 as newyear_gap_seconds,
+        -- Sinterklaas: normaal mag een nummer maar één keer per 24 uur langs.
+        -- Op 5 december zijn er maar 19 nummers en speelt het genre een groot
+        -- deel van de avond, dus daar is de afstand 90 minuten zodat ze terug
+        -- mogen komen in plaats van na een paar uur op te zijn.
+        case
+            when strftime('%m-%d', 'now', 'localtime') = '12-05' then 5400
+            else 86400
+        end as sinterklaas_gap_seconds
 ),
 genre_flags as (
     select
@@ -151,6 +159,7 @@ base_eligible as (
         s.christmas_share,
         s.newyear_share,
         s.newyear_gap_seconds,
+        s.sinterklaas_gap_seconds,
         case
             when coalesce(gf.is_sinterklaas, 0) = 1 then 1
             else 0
@@ -303,7 +312,7 @@ eligible as (
             -- Nieuwjaar: vangnet van een half uur; de rotatie en de
             -- minimumafstand in het where-blok doen het echte werk.
             when is_newyear = 1 and newyear_share > 0 then last_played is null or last_played < (cast(strftime('%s', 'now') as integer) - newyear_gap_seconds)
-            when is_sinterklaas = 1 then last_played is null or last_played < (cast(strftime('%s', 'now') as integer) - 86400)
+            when is_sinterklaas = 1 then last_played is null or last_played < (cast(strftime('%s', 'now') as integer) - sinterklaas_gap_seconds)
             when is_christmas = 1 then last_played is null or last_played < (cast(strftime('%s', 'now') as integer) - tier_cooldown)
             -- Fout mag sporadisch terugkomen, MAAR een fout nummer dat (bijna)
             -- een hit is, gedraagt zich als een hit: die mag overdag gewoon
