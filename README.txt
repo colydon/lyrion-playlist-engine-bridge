@@ -658,6 +658,41 @@ en logt hij "Queue for ... grew while a stop was pending".
 Zonder "when" (of met "when":"now") stopt alleen het beheer van de engine, zoals
 voorheen. In Homey: een HTTP-request-kaartje met bovenstaande body.
 
+DONT STOP THE MUSIC (DSTM) MAG NIET BIJSPRINGEN
+LMS heeft de plugin "Don't Stop The Music" (onderdeel van LastMix) die de wachtrij
+vult zodra hij bijna leeg is. Die vecht met "stoppen na dit nummer": de engine
+knipt de wachtrij af tot het huidige nummer, DSTM vult hem binnen enkele seconden
+weer aan, de engine knipt opnieuw, enz. In het engine-log zie je dan elke ronde
+
+    Queue for <speler> grew while a stop was pending (N tracks); trimming it again.
+
+In het LMS-log staan dan afwisselend playlist delete (engine) en playlist addtracks
+(DSTM). Soms speelt daardoor zelfs hetzelfde nummer nog een keer.
+
+Oplossing: de plugin PlaylistEngineBridge (install.xml + Plugin.pm) meldt via
+<canConflictWithDSTM>1</canConflictWithDSTM> en disableDSTM() dat DSTM moet
+wijken zolang de engine een sessie voor die speler heeft. De plugin haalt elke
+20 s /api/sessions op in een hulpproces en zet de spelerslijst in
+/tmp/playlist_engine_bridge_sessions.json (max. 120 s oud; ouder = engine
+onbereikbaar en DSTM mag weer bijspringen).
+
+Controle:
+    ls -la /tmp/playlist_engine_bridge_sessions.json     # moet bestaan en recent zijn
+    grep -i "Engine-sessies\|sessielijst" /var/log/slimserver/server.log
+    touch /tmp/playlist_engine_bridge_debug              # logt elke DSTM-vraag
+    grep "DSTM-vraag" /var/log/slimserver/server.log | tail
+    # -> "engine actief = ja, DSTM blijft eraf" tijdens een sessie
+    rm /tmp/playlist_engine_bridge_debug                 # daarna weer uit
+
+Let op: na de reboot van 4 december kwam hier de oude pluginversie 0.1.0 terug
+(zonder DSTM-onderdrukking) omdat /home/tc/lms_plugin uit de backup-snapshot kwam.
+Zonder die onderdrukking werkt "stoppen na dit nummer" niet meer. Controleer na
+elke reboot:
+    grep -c canConflictWithDSTM /usr/local/slimserver/Plugins/PlaylistEngineBridge/install.xml
+    grep -c disableDSTM /usr/local/slimserver/Plugins/PlaylistEngineBridge/Plugin.pm
+Beide moeten 1 zijn; anders de repo-versie uploaden naar /home/tc/lms_plugin EN
+/usr/local/slimserver/Plugins en LMS herstarten.
+
 DIRECT STOPPEN (hard)
     POST http://192.168.0.54:8787/api/stop
     Header: X-API-Key: <token>
