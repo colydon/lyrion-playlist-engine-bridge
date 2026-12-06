@@ -30,6 +30,7 @@ class FakeLms(BaseHTTPRequestHandler):
         "bb:bb": {"mode": "play", "power": 1, "mixer volume": 42, "playlist_tracks": 6, "playlist_cur_index": 1, "time": 12.0},
     }
     commands = []
+    frozen = False
 
     def do_POST(self):
         length = int(self.headers.get("Content-Length") or 0)
@@ -40,6 +41,10 @@ class FakeLms(BaseHTTPRequestHandler):
         if params[0] == "players":
             body = {"result": {"count": 2, "players_loop": list(FakeLms.players.values())}}
         elif params[0] == "status":
+            # Speelt de speler, dan loopt de tijd door; zo kan de engine meten of
+            # er echt nog iets speelt (zie _is_playing_now).
+            if FakeLms.state[ref].get("mode") == "play" and not FakeLms.frozen:
+                FakeLms.state[ref]["time"] = round(float(FakeLms.state[ref].get("time") or 0) + 1.5, 2)
             body = {"result": dict(FakeLms.state[ref], connected=1)}
         elif params[0] == "mixer" and params[1] == "volume":
             value = params[2]
@@ -236,13 +241,25 @@ def main() -> int:
 
         # Speelt hij nog wel, dan is dezelfde druk een harde stop.
         gestart.clear()
-        FakeLms.state["bb:bb"].update({"mode": "play"})
+        FakeLms.frozen = False
+        FakeLms.state["bb:bb"].update({"mode": "play", "time": 10.0})
         maak_sessie("bb:bb", stop_flag=True)
         FakeLms.commands.clear()
         result = manager.toggle_playlist("DagAvondMix", "Laptop", "bb:bb")
         check("toggle met vlag en mode=play stopt hard", result["state"] == "stopped", str(result))
         check("harde stop wist de sessie", manager.state_store.get_session("bb:bb") is None)
         check("harde stop start niets", gestart == [], str(gestart))
+
+        # Mode=play maar de tijd staat stil (leeggespeelde CastBridge): starten.
+        gestart.clear()
+        FakeLms.frozen = True
+        FakeLms.state["bb:bb"].update({"mode": "play", "time": 180.0})
+        maak_sessie("bb:bb", stop_flag=True)
+        FakeLms.commands.clear()
+        result = manager.toggle_playlist("DagAvondMix", "Laptop", "bb:bb")
+        check("toggle met stilstaande tijd start opnieuw", result["state"] == "playing", str(result))
+        check("stilstaande tijd start de playlist", gestart == [("DagAvondMix", "bb:bb")], str(gestart))
+        FakeLms.frozen = False
     finally:
         manager.start_playlist = origineel_start
 

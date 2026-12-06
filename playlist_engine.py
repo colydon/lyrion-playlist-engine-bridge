@@ -2813,42 +2813,37 @@ class SessionManager:
             }
 
         if session.get("stop_after_track"):
-            # Er wacht nog een stop. Speelt de speler nog? Dan is deze druk de
-            # "nu direct stoppen"-actie. Speelt hij niet meer (mode=stop of pause,
-            # bijv. omdat het laatste nummer al klaar is), dan is de stop dus al
+            # Er wacht nog een stop. Speelt de speler écht nog? Dan is deze druk de
+            # "nu direct stoppen"-actie. Speelt hij niet meer, dan is de stop al
             # afgerond en verwacht de gebruiker dat de knop weer start - een harde
             # stop zou alleen de wachtrij leeggooien en niets laten horen.
-            try:
-                status = self.lms.status(pid)
-            except RequestError:
-                status = {}
-            mode = str(status.get("mode") or "").lower()
-
-            if mode != "play":
-                target_playlist = playlist_name or session["playlist_name"]
-                LOGGER.info(
-                    "Toggle on %s while a stop was pending but nothing is playing (mode=%s); starting %s again.",
-                    pid,
-                    mode or "unknown",
-                    target_playlist,
-                )
-                self.state_store.stop_session(pid)
-                self._clear_runtime_state(pid)
-                self.start_playlist(target_playlist, player_name, pid)
+            # Niet alleen naar `mode` kijken: een CastBridge-speler die zijn
+            # wachtrij heeft leeggespeeld blijft soms `mode=play` melden terwijl de
+            # tijd allang stil staat. Daarom meten we of de tijd nog vooruitloopt.
+            if self._is_playing_now(pid):
+                self.hard_stop(pid)
                 return {
                     "player_id": pid,
                     "player_name": player["name"],
-                    "playlist": target_playlist,
-                    "state": "playing",
+                    "playlist": session["playlist_name"],
+                    "state": "stopped",
                     "stop_pending": False,
                 }
 
-            self.hard_stop(pid)
+            target_playlist = playlist_name or session["playlist_name"]
+            LOGGER.info(
+                "Toggle on %s while a stop was pending but the playback is finished; starting %s again.",
+                pid,
+                target_playlist,
+            )
+            self.state_store.stop_session(pid)
+            self._clear_runtime_state(pid)
+            self.start_playlist(target_playlist, player_name, pid)
             return {
                 "player_id": pid,
                 "player_name": player["name"],
-                "playlist": session["playlist_name"],
-                "state": "stopped",
+                "playlist": target_playlist,
+                "state": "playing",
                 "stop_pending": False,
             }
 
@@ -2860,6 +2855,39 @@ class SessionManager:
             "state": "stopping_after_track",
             "stop_pending": True,
         }
+
+    def _is_playing_now(self, player_id: str, sample_seconds: float = 1.5) -> bool:
+        """True als de speler nu écht afspeelt: mode=play én de tijd loopt door.
+
+        Alleen naar `mode` kijken is niet genoeg. Een CastBridge-speler die zijn
+        wachtrij heeft leeggespeeld blijft soms `mode=play` melden met de tijd
+        stil op het einde; een druk op de knop zou dan een harde stop doen in
+        plaats van opnieuw beginnen.
+        """
+        try:
+            first = self.lms.status(player_id)
+        except RequestError:
+            return False
+
+        if str(first.get("mode") or "").lower() != "play":
+            return False
+
+        power = first.get("power")
+        if power is not None and int(power) == 0:
+            return False
+
+        first_time = float(first.get("time") or 0.0)
+        time.sleep(max(sample_seconds, 0.0))
+
+        try:
+            second = self.lms.status(player_id)
+        except RequestError:
+            return False
+
+        if str(second.get("mode") or "").lower() != "play":
+            return False
+
+        return float(second.get("time") or 0.0) > first_time + 0.5
 
     def _trim_queue_to_current_track(self, player_id: str) -> int:
         """Laat alleen het huidige nummer in de wachtrij staan.

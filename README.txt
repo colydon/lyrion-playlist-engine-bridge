@@ -64,6 +64,30 @@ niet meer killen en maakt de engine root-bestanden aan. bootlocal start hem
 daarom met `su tc -c`. Handmatig herstarten: `sh restart_engine.sh`
 (kopie: tools/restart_engine_remote.sh).
 
+LMS PAS STARTEN ALS HET NETWERK KLAAR IS (anders 403 + geen scrobbles)
+Op 5/6 december 2026, na een reboot:
+- `/settings/...` gaf 403 in de browser (en dus ook geen herstart via de UI),
+- de Last.fm-scrobbler logde elke minuut "Couldn't resolve IP address for:
+  post.audioscrobbler.com",
+- terwijl `nslookup` en `ping` vanaf de shell gewoon werkten.
+
+Oorzaak: LMS bepaalde bij de start zijn eigen IP met een UDP-truc
+(Slim::Utils::IPDetect) en gaf na 5 pogingen (60 s uit elkaar) op, en de
+DNS-configuratie werd gelezen toen eth0 nog niet klaar was. Daarna blijft:
+- `Slim::Utils::Network::serverAddr()` = 127.0.0.1, en omdat `ip_on_different_network()`
+dan ALLE LAN-clients als "extern" ziet, geeft LMS 403 op elke instellingenpagina
+  (`prefs/server.prefs`: protectSettings: 1).
+- De resolver van dat proces werkt niet meer tot een herstart.
+Het IP van de Pi klopte wel (192.168.0.54), dus het leek netwerkgerelateerd maar
+het zat in de volgorde.
+
+Oplossing: `wait_for_network` in `/opt/bootlocal.sh` (bron tools/bootlocal.sh).
+Die wacht (max. 120 s, in stappen van 2 s) tot eth0 een adres heeft, de gateway
+bereikbaar is, DNS een naam kan opzoeken én het jaar >= 2024 is, en start dan pas
+`pcp_startup.sh` (LMS). Handmatig herstellen zonder reboot:
+    sudo /usr/local/etc/init.d/slimserver stop  > /dev/null 2>&1 < /dev/null
+    sudo /usr/local/etc/init.d/slimserver start > /dev/null 2>&1 < /dev/null
+
 CHRISTMAS SCHEDULE (local LMS time)
 - Dec 5: 0% (Sinterklaas only, never combine the two)
 - Dec 1-4: 15%
@@ -604,6 +628,15 @@ Instellingen in /usr/local/slimserver/prefs/castbridge.xml (bijgewerkt 11-11-202
   deze spelers geen voortgangsbalk en geen afstandsbediening.
   Let op: een nieuw toegevoegde speaker erft de <common>-instellingen (flc/48k).
   Stopt een nieuw apparaat na een paar seconden? Zet hem dan ook op mp3 + 96000.
+- METADATA PER APPARAAT (sinds 6 december 2026): alle apparaten behalve de JBL
+  hebben nu expliciet <send_metadata>1</send_metadata> en
+  <send_coverart>1</send_coverart> in hun eigen <device>-blok. In de <common>
+  stonden die al op 1, maar de ervaring op 6 december was dat Nest Hubs met een
+  scherm alleen nog "Streaming from LMS" toonden (dat is de titel die de bridge
+  gebruikt als er geen metadata meegaat). Expliciet per apparaat maakt dat
+  onafhankelijk van de overerving; een apparaat toevoegen dat wél metadata moet
+  tonen: zet de twee regels in het blok (of laat ze weg en test of de hub de
+  titel toont).
 
 - Kantoor -> sinds 11-11-2026 <mode>mp3</mode> (zelfde profiel als de JBL, geen
   <sample_rate>). Daarvoor erfde hij flc uit <common>: de bridge converteerde
@@ -723,9 +756,14 @@ De engine kent de stand en beslist, dus Homey hoeft geen toestand bij te houden:
 - sessie, geen vlag      -> stoppen na dit nummer        (state: stopping_after_track)
 - sessie met die vlag    -> direct alles stoppen         (state: stopped)
 
-Speelt de speler op dat laatste moment niet meer (mode=stop of pause, bijv. omdat
-het laatste nummer al klaar is), dan start dezelfde druk de playlist weer in
-plaats van de wachtrij leeg te gooien. De knop is dus nooit een dode knop.
+Speelt de speler op dat laatste moment niet meer, dan start dezelfde druk de
+playlist weer in plaats van de wachtrij leeg te gooien. De knop is dus nooit een
+dode knop. "Speelt niet meer" wordt gemeten, niet geraden: de engine leest twee
+keer de status (1,5 s uit elkaar) en kijkt of de speeltijd nog vooruitloopt.
+Alleen naar mode kijken werkt niet: een CastBridge-speler die zijn wachtrij heeft
+leeggespeeld blijft soms mode=play melden met de tijd stil op het einde - en dan
+deed de knop een harde stop in plaats van te starten (gezien op 6 december,
+08:56: de derde druk was pas een start).
 
 Elke druk op de fysieke knop stuurt dus dezelfde POST, ongeacht de stand van de
 virtuele schakelaar. De response bevat "state" en "stop_pending" als je de
