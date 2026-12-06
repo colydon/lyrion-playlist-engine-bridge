@@ -685,32 +685,52 @@ STOPPEN NA HET HUIDIGE NUMMER (via de API / Homey)
     Header: X-API-Key: <token>
     Body: {"player_name":"Slaapkamer","when":"track"}
 
-De engine knipt de wachtrij dan af tot het nummer dat nu speelt: dat nummer loopt
-gewoon af, daarna stopt het en zet de engine de speler uit. Daardoor laat de bridge
-het Cast-apparaat meteen los en keert het scherm direct terug naar zijn eigen
+De engine knipt de wachtrij meteen terug tot het nummer dat nu speelt - dat is
+in LMS direct zichtbaar (je ziet dat hij gaat stoppen) en het volgende nummer
+kan daardoor niet meer beginnen. Het lopende nummer speelt gewoon door.
+
+Daarna zet de engine de speler uit op het moment dat dit nummer klaar is:
+stoppen, wachtrij leeg, `power 0`, sessie opgeruimd. Daardoor laat de bridge het
+Cast-apparaat meteen los en keert het scherm direct terug naar zijn eigen
 weergave (zonder de 30 s durende "receiver"-melding).
+
+Wanneer rondt hij af? Drie gevallen, alle drie zonder gokken:
+- de waker ziet dat het nummer op zijn einde staat (`time` >= `duration` - 0,4 s);
+- LMS is doorgeschoven naar de volgende queue-index;
+- de speler staat stil of gepauzeerd.
+
+Die waker is een klein achtergrondproces dat tijdens een wachtende stop elke
+0,4 s de lichte status ophaalt. Een gewone timer op "duratie + 1 s" bleek te grof:
+LMS schuift namelijk meteen door en de CastBridge start het volgende nummer soms
+binnen een seconde, waardoor je dat nummer heel even hoorde voordat de stop
+ingreep (6 december 2026, Kantoor). Nu wordt er gestopt op het moment dat het
+nummer klaar is, dus je hoort geen volgend nummer. Daarna wordt de wachtrij
+leeggemaakt en de speler uitgezet - zoals altijd.
+
+De wachtrij werd op 6 december even niet meer afgeknipt, omdat `playlist delete`
+een enkele keer LMS het huidige nummer opnieuw liet openen (zelfde liedje nog een
+keer). Bij hertest bleek dat niet reproduceerbaar: 1 tot 6 deletes achter elkaar
+lieten het nummer gewoon doorspelen (tijd liep door, geen nieuwe `newsong`).
+Daarom knippen we weer gewoon, in één keer bij de druk op de knop. Mocht een
+speler zich ooit toch verslikken, dan rondt de waker alsnog af aan het einde van
+het nummer.
 Let op: een CastBridge-speler die zijn wachtrij heeft leeggespeeld blijft soms op
 `pause` staan in plaats van op `stop`. Beide tellen als "klaar": de engine zet de
 speler uit en ruimt de sessie op. Zonder dat bleef de sessie met de vlag hangen en
 deed de volgende druk op de knop een harde stop (wachtrij leeg, niets gestart)
 in plaats van opnieuw te beginnen.
-De engine bewaakt dat ook: stop/afknippen en het bijvullen van de wachtrij kunnen
-ekaar niet meer kruisen. Komt er toch een track bij terwijl de stop al wacht (bijv.
-van buiten de engine), dan knipt hij de wachtrij in de volgende ronde opnieuw af
-en logt hij "Queue for ... grew while a stop was pending".
 Zonder "when" (of met "when":"now") stopt alleen het beheer van de engine, zoals
 voorheen. In Homey: een HTTP-request-kaartje met bovenstaande body.
 
 DONT STOP THE MUSIC (DSTM) MAG NIET BIJSPRINGEN
 LMS heeft de plugin "Don't Stop The Music" (onderdeel van LastMix) die de wachtrij
 vult zodra hij bijna leeg is. Die vecht met "stoppen na dit nummer": de engine
-knipt de wachtrij af tot het huidige nummer, DSTM vult hem binnen enkele seconden
-weer aan, de engine knipt opnieuw, enz. In het engine-log zie je dan elke ronde
-
-    Queue for <speler> grew while a stop was pending (N tracks); trimming it again.
-
-In het LMS-log staan dan afwisselend playlist delete (engine) en playlist addtracks
-(DSTM). Soms speelt daardoor zelfs hetzelfde nummer nog een keer.
+knipte de wachtrij af tot het huidige nummer, DSTM vulde hem binnen enkele
+seconden weer aan, de engine knipte opnieuw, enz. (Sinds 6 december 2026 knipt de
+engine niet meer, maar het onderdrukken van DSTM blijft nodig: anders blijft de
+speler doorgaan.) In het LMS-log zie je dan afwisselend playlist delete (engine)
+en playlist addtracks (DSTM). Soms speelde daardoor zelfs hetzelfde nummer nog
+een keer.
 
 Oplossing: de plugin PlaylistEngineBridge (install.xml + Plugin.pm) meldt via
 <canConflictWithDSTM>1</canConflictWithDSTM> en disableDSTM() dat DSTM moet
@@ -756,14 +776,18 @@ De engine kent de stand en beslist, dus Homey hoeft geen toestand bij te houden:
 - sessie, geen vlag      -> stoppen na dit nummer        (state: stopping_after_track)
 - sessie met die vlag    -> direct alles stoppen         (state: stopped)
 
-Speelt de speler op dat laatste moment niet meer, dan start dezelfde druk de
-playlist weer in plaats van de wachtrij leeg te gooien. De knop is dus nooit een
-dode knop. "Speelt niet meer" wordt gemeten, niet geraden: de engine leest twee
-keer de status (1,5 s uit elkaar) en kijkt of de speeltijd nog vooruitloopt.
-Alleen naar mode kijken werkt niet: een CastBridge-speler die zijn wachtrij heeft
-leeggespeeld blijft soms mode=play melden met de tijd stil op het einde - en dan
-deed de knop een harde stop in plaats van te starten (gezien op 6 december,
-08:56: de derde druk was pas een start).
+De knop kijkt alleen naar de vlag in de sessie - geen metingen aan `mode` of aan
+de speeltijd. Dat is bewust: een versie die dat wel deed startte op 6 december
+2026 een nieuwe lijst terwijl er nog gespeeld werd, en was daardoor
+onvoorspelbaar. Zodra het laatste nummer klaar is, ruimt de engine de sessie zelf
+op (timer + onderhoudslus), dus de volgende druk start gewoon weer.
+Staat de speler stil of gepauzeerd terwijl de sessie nog bestaat (bijv. omdat je
+in de LMS-app zelf stopte), dan rondt de eerste druk het beheer af (speler uit,
+sessie weg) en start de tweede druk de playlist.
+Let op: zit er in een kamer meer dan ��n speler, gebruik dan `"room":"Kantoor"`
+in plaats van `player_name`; de engine kiest dan de speler die daadwerkelijk
+uitlegt. Met een vaste `player_name` bedien je precies die ene speler - ook als
+de muziek in die kamer op een andere speler loopt.
 
 Elke druk op de fysieke knop stuurt dus dezelfde POST, ongeacht de stand van de
 virtuele schakelaar. De response bevat "state" en "stop_pending" als je de

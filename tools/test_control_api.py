@@ -26,8 +26,8 @@ class FakeLms(BaseHTTPRequestHandler):
         "bb:bb": {"playerid": "bb:bb", "name": "Laptop", "modelname": "Squeezelite-X", "connected": 1, "power": 1, "isplaying": 1},
     }
     state = {
-        "aa:aa": {"mode": "stop", "power": 1, "mixer volume": 40, "playlist_tracks": 0, "playlist_cur_index": 0, "time": 0},
-        "bb:bb": {"mode": "play", "power": 1, "mixer volume": 42, "playlist_tracks": 6, "playlist_cur_index": 1, "time": 12.0},
+        "aa:aa": {"mode": "stop", "power": 1, "mixer volume": 40, "playlist_tracks": 0, "playlist_cur_index": 0, "time": 0, "duration": 0},
+        "bb:bb": {"mode": "play", "power": 1, "mixer volume": 42, "playlist_tracks": 6, "playlist_cur_index": 1, "time": 12.0, "duration": 200.0},
     }
     # Wachtrij per speler, zodat insert en "playlist index" echt iets veranderen.
     queues = {
@@ -299,38 +299,45 @@ def main() -> int:
 
     manager.start_playlist = nep_start
     try:
-        FakeLms.state["bb:bb"].update({"mode": "pause", "playlist_tracks": 1, "playlist_cur_index": 0})
-        maak_sessie("bb:bb", stop_flag=True)
+        # 1) Sessie zonder vlag, speler speelt: stop na dit nummer.
+        FakeLms.state["bb:bb"].update({"mode": "play", "time": 40.0})
+        maak_sessie("bb:bb")
         FakeLms.commands.clear()
         result = manager.toggle_playlist("DagAvondMix", "Laptop", "bb:bb")
-        check("toggle na beeindigde stop start opnieuw", result["state"] == "playing", str(result))
-        check("toggle start dezelfde playlist opnieuw", gestart == [("DagAvondMix", "bb:bb")], str(gestart))
-        check("toggle stuurt geen stop/clear", not any(
-            isinstance(params, list) and params[:1] == ["playlist"] and str(params[1]) in {"stop", "clear"}
-            for _ref, params in FakeLms.commands
-        ), str(FakeLms.commands))
+        check("toggle tijdens afspelen zet de stop klaar", result["state"] == "stopping_after_track", str(result))
+        check("stop klaarzetten start niets", gestart == [], str(gestart))
+        check(
+            "stop klaarzetten knipt de wachtrij af",
+            any(params[:2] == ["playlist", "delete"] for _ref, params in FakeLms.commands),
+            str(FakeLms.commands),
+        )
+        check("stop klaarzetten zet de vlag", manager.state_store.get_session("bb:bb")["stop_after_track"] == 1)
 
-        # Speelt hij nog wel, dan is dezelfde druk een harde stop.
+        # 2) Sessie met vlag: direct afbreken (ook als de speler toevallig stil staat -
+        #    de knop gokt niet op mode).
         gestart.clear()
-        FakeLms.frozen = False
-        FakeLms.state["bb:bb"].update({"mode": "play", "time": 10.0})
-        maak_sessie("bb:bb", stop_flag=True)
+        FakeLms.state["bb:bb"].update({"mode": "pause"})
         FakeLms.commands.clear()
         result = manager.toggle_playlist("DagAvondMix", "Laptop", "bb:bb")
-        check("toggle met vlag en mode=play stopt hard", result["state"] == "stopped", str(result))
+        check("toggle met vlag stopt direct", result["state"] == "stopped", str(result))
         check("harde stop wist de sessie", manager.state_store.get_session("bb:bb") is None)
         check("harde stop start niets", gestart == [], str(gestart))
 
-        # Mode=play maar de tijd staat stil (leeggespeelde CastBridge): starten.
-        gestart.clear()
-        FakeLms.frozen = True
-        FakeLms.state["bb:bb"].update({"mode": "play", "time": 180.0})
-        maak_sessie("bb:bb", stop_flag=True)
+        # 3) Daarna is er geen sessie meer: de volgende druk start.
+        FakeLms.state["bb:bb"].update({"mode": "stop"})
         FakeLms.commands.clear()
         result = manager.toggle_playlist("DagAvondMix", "Laptop", "bb:bb")
-        check("toggle met stilstaande tijd start opnieuw", result["state"] == "playing", str(result))
-        check("stilstaande tijd start de playlist", gestart == [("DagAvondMix", "bb:bb")], str(gestart))
-        FakeLms.frozen = False
+        check("toggle zonder sessie start", result["state"] == "playing", str(result))
+        check("toggle zonder sessie start de playlist", gestart == [("DagAvondMix", "bb:bb")], str(gestart))
+
+        # 4) Sessie zonder vlag maar er speelt niets: direct afronden, niet starten.
+        gestart.clear()
+        FakeLms.state["bb:bb"].update({"mode": "stop"})
+        maak_sessie("bb:bb")
+        result = manager.toggle_playlist("DagAvondMix", "Laptop", "bb:bb")
+        check("toggle op een stilstaande sessie rondt af", result["state"] == "stopped", str(result))
+        check("stilstaande sessie start niets", gestart == [], str(gestart))
+        check("stilstaande sessie wist de sessie", manager.state_store.get_session("bb:bb") is None)
     finally:
         manager.start_playlist = origineel_start
 
@@ -342,6 +349,53 @@ def main() -> int:
     check("onderhoudslus rondt stop op pause af", manager.state_store.get_session("aa:aa") is None)
     check("onderhoudslus zet de speler uit", ("aa:aa", ["power", "0"]) in FakeLms.commands, str(FakeLms.commands))
     FakeLms.state["aa:aa"].update({"mode": "stop", "playlist_tracks": 0})
+
+    # Stop na dit nummer: de wachtrij wordt meteen afgeknipt tot het huidige nummer.
+    FakeLms.state["bb:bb"].update({"mode": "play", "playlist_cur_index": 1})
+    maak_sessie("bb:bb")
+    FakeLms.commands.clear()
+    stop_result = manager.stop_playlist("Laptop", "bb:bb", "track")
+    check("stop na nummer zet de vlag", stop_result["after_current_track"] is True, str(stop_result))
+    check(
+        "stop na nummer knipt de wachtrij af",
+        any(params[:2] == ["playlist", "delete"] for _ref, params in FakeLms.commands),
+        str(FakeLms.commands),
+    )
+    check("stop na nummer onthoudt de index", manager._stop_after_index.get("bb:bb") == 1, str(manager._stop_after_index))
+
+    # LMS schuift door naar de volgende track -> afronden zonder dat er iets blijft spelen.
+    FakeLms.state["bb:bb"].update({"playlist_cur_index": 2})
+    FakeLms.commands.clear()
+    manager.maintain_sessions()
+    check("stop na nummer rondt af bij de volgende track", manager.state_store.get_session("bb:bb") is None)
+    check(
+        "stop na nummer maakt de wachtrij leeg",
+        ("bb:bb", ["playlist", "clear"]) in FakeLms.commands,
+        str(FakeLms.commands),
+    )
+
+    # De timer/waker rondt af als het nummer klaar is.
+    FakeLms.state["bb:bb"].update({"mode": "stop", "playlist_cur_index": 4})
+    maak_sessie("bb:bb", stop_flag=True)
+    manager._stop_after_index["bb:bb"] = 4
+    FakeLms.commands.clear()
+    manager._stop_after_track_timer("bb:bb")
+    check("timer rondt de stop af", manager.state_store.get_session("bb:bb") is None)
+    check("timer zet de speler uit", ("bb:bb", ["power", "0"]) in FakeLms.commands, str(FakeLms.commands))
+
+    # De waker rondt af zodra het nummer op zijn einde staat, ook als LMS blijft
+    # hangen op mode=play (CastBridge).
+    FakeLms.state["bb:bb"].update({"mode": "play", "playlist_cur_index": 4, "time": 199.8, "duration": 200.0})
+    maak_sessie("bb:bb", stop_flag=True)
+    manager._stop_after_index["bb:bb"] = 4
+    FakeLms.commands.clear()
+    manager._watch_stop_after_track("bb:bb")
+    check("waker rondt af op het einde van het nummer", manager.state_store.get_session("bb:bb") is None)
+    check("waker zet de speler uit", ("bb:bb", ["power", "0"]) in FakeLms.commands, str(FakeLms.commands))
+
+    # De zone-tests hieronder rekenen op hun eigen activiteitstijden; de
+    # onderhoudslus heeft tijdens deze tests al het een en ander genoteerd.
+    manager._activity_note_at.clear()
 
     # Kantoor gaat spelen, Laptop stopt: nu moet Kantoor gekozen worden.
     FakeLms.state["aa:aa"].update({"mode": "play", "playlist_tracks": 4})

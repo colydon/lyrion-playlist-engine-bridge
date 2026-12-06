@@ -295,17 +295,19 @@ response contains `state` and `stop_pending` if you want to mirror it.
 
 Wat de engine daarbij doet:
 
-- De wachtrij wordt teruggeknipt tot het nummer dat nu speelt; daarna wordt niet meer
-  bijgevuld.
-- Zodra de speler op `stop` staat, wordt hij uitgezet (`power 0`), zodat de bridge het
-  Cast-apparaat meteen loslaat.
+- De wachtrij wordt **niet** meer afgeknipt. `playlist delete` laat LMS bij een CastBridge het
+  huidige nummer opnieuw openen en vanaf 0 beginnen (zelfde liedje nog een keer, 6 december
+  2026). In plaats daarvan onthoudt de engine de queue-index van dat moment en plant hij een
+  timer op het einde van het nummer (+1 s).
+- Zodra die timer afgaat - of zodra de onderhoudslus ziet dat LMS is doorgeschoven naar de
+  volgende index - wordt er gestopt, de wachtrij geleegd en de speler uitgezet (`power 0`),
+  zodat de bridge het Cast-apparaat meteen loslaat.
 - Staat de speler al gepauzeerd of gestopt, dan wordt de opdracht direct afgerond.
 - Komt de weergave niet vooruit (het nummer blijft op dezelfde tijd staan), dan wordt de
   speler alsnog uitgezet. Zonder die controle bleef een vastgelopen speler eindeloos hangen,
   omdat een sessie met deze vlag niet meer bijgevuld en niet meer gecontroleerd werd.
-- Stop en top-up sluiten elkaar uit (`_session_lock`): een top-up die al liep kan niet meer
-  toevoegen nadat de wachtrij is afgeknipt. Groeit de wachtrij toch tijdens een wachtende stop
-  (bijvoorbeeld door een andere bron), dan knipt de onderhoudslus hem opnieuw af.
+- Tijdens een wachtende stop wordt niet bijgevuld en blijft DSTM eraf (`_session_lock` plus de
+  bridge-plugin), dus de wachtrij loopt gewoon leeg aan het eind van het nummer.
 
 Elke `start` en `stop` wordt met zijn parameters gelogd
 (`Start request: playlist=… player_name=…` / `Stop request: … when=…`), zodat je in

@@ -742,6 +742,17 @@ class LmsClient:
             )
         return dict(payload)
 
+    def status_brief(self, player_id: str) -> Dict[str, Any]:
+        """Lichte status (zonder wachtrij): mode, tijd, duratie en queue-index.
+
+        Wordt gebruikt door de waker van "stop na dit nummer", die een paar keer
+        per seconde kijkt of het nummer al klaar is. Een volledige status met 500
+        wachtrijregels zou daarvoor te veel werk zijn.
+        """
+        response = self._request(player_id, ["status", 0, 0])
+        payload = response.get("result") if isinstance(response, dict) else None
+        return dict(payload) if isinstance(payload, dict) else {}
+
     def power_on(self, player_id: str) -> None:
         self._request(player_id, ["power", 1])
 
@@ -1281,6 +1292,12 @@ class SessionManager:
         # uitstaand apparaat soms achter, en dan zou een tweede druk op dezelfde
         # toets de verkeerde kant op redeneren.
         self._mute_state: Dict[str, tuple] = {}
+        # "Stop na dit nummer": bij welke queue-index de stop is aangevraagd. De
+        # wachtrij wordt niet afgeknipt (dat laat een CastBridge het huidige
+        # nummer opnieuw beginnen); zodra de index verandert of de timer afgaat,
+        # stoppen we en gooien we de wachtrij leeg.
+        self._stop_after_index: Dict[str, int] = {}
+        self._stop_after_timers: List[threading.Timer] = []
 
     def start_background_loop(self) -> None:
         if self._thread and self._thread.is_alive():
@@ -1305,6 +1322,7 @@ class SessionManager:
         self._skip_storm.pop(player_id, None)
         self._expected_skip_until.pop(player_id, None)
         self._mute_state.pop(player_id, None)
+        self._stop_after_index.pop(player_id, None)
 
     def _can_attempt_recovery(self, player_id: str, now: float) -> bool:
         last_attempt_at = self._last_recovery_attempt_at.get(player_id, 0.0)
@@ -1651,37 +1669,52 @@ class SessionManager:
             queued_from_current = queue_ids[current_index:] if 0 <= current_index < len(queue_ids) else queue_ids
 
             if session.get("stop_after_track"):
-                # "Stop na het huidige nummer": zet de speler uit zodra hij stilstaat,
-                # zodat de bridge het Cast-apparaat direct loslaat.
-                # `pause` telt hier ook als klaar: een CastBridge-speler die zijn
-                # wachtrij heeft leeggespeeld blijft soms op pause staan in plaats
-                # van op stop. Zonder deze tak bleef de sessie met de vlag hangen en
-                # deed de volgende druk op de knop een harde stop (wachtrij leeg,
-                # niets gestart) in plaats van opnieuw te beginnen.
+                # "Stop na het huidige nummer": de wachtrij wordt NIET meer
+                # afgeknipt. Bij een CastBridge liet `playlist delete` LMS het
+                # huidige nummer opnieuw openen en vanaf 0 beginnen, waardoor het
+                #zelfde liedje nog een keer speelde (gezien op 6 december, 13:22).
+                # In plaats daarvan onthouden we bij welke index de stop is
+                # aangevraagd en ronden we af zodra die track klaar is: de timer
+                # hieronder doet dat op tijd, en deze lus vangt het op als LMS al
+                # naar de volgende track is doorgeschoven (of na een herstart).
                 if mode in {"stop", "pause"}:
-                    try:
-                        self.lms.power_off(player_id)
-                        LOGGER.info(
-                            "Player %s powered off after the last track; the Cast device is released.",
-                            player_id,
-                        )
-                    except RequestError as exc:
-                        LOGGER.warning("Could not power off %s: %s", player_id, exc)
-                    self.state_store.stop_session(player_id)
-                    self._clear_runtime_state(player_id)
+                    self._finalize_stop_after_track(player_id, f"mode={mode}")
                     continue
 
-                if total_tracks > current_index + 1:
-                    # Er zijn (bijv. door een top-up die al liep) tracks bijgekomen
-                    # terwijl de stop al aangevraagd was: opnieuw afknippen.
+                verwacht = self._stop_after_index.get(player_id)
+                if verwacht is None:
+                    # Bijv. na een herstart van de engine: de wachtrij stond al
+                    # stil of het nummer was al begonnen. Onthoud de index en
+                    # plan de timer opnieuw, zodat we niet op de lus hoeven te
+                    # wachten.
+                    self._stop_after_index[player_id] = current_index
+                    resterend = self._seconds_left(player_id)
+                    if resterend is not None:
+                        self._schedule_stop_after_track(player_id, resterend)
+                elif current_index != verwacht:
                     LOGGER.info(
-                        "Queue for %s grew while a stop was pending (%s tracks); trimming it again.",
+                        "Stop-after-track: %s is doorgeschoven van index %s naar %s; stoppen.",
                         player_id,
-                        total_tracks,
+                        verwacht,
+                        current_index,
                     )
-                    self._trim_queue_to_current_track(player_id)
-                    self._clear_playback_progress_state(player_id)
+                    self._finalize_stop_after_track(player_id, "next track started")
                     continue
+                else:
+                    # Het nummer kan ook afgelopen zijn zonder dat LMS doorschuift:
+                    # een CastBridge blijft soms op het laatste moment staan
+                    # (mode=play, tijd == duratie). Dan meteen afronden in plaats
+                    # van de stall-detectie (45 s) af te wachten.
+                    duration = float(status.get("duration") or 0)
+                    if mode == "play" and duration > 0 and playback_time >= duration - 1.0:
+                        LOGGER.info(
+                            "Stop-after-track: %s staat op het einde van het nummer (%.1f/%.1f s); stoppen.",
+                            player_id,
+                            playback_time,
+                            duration,
+                        )
+                        self._finalize_stop_after_track(player_id, "einde van het nummer")
+                        continue
 
                 # Een sessie met deze vlag wordt niet meer bijgevuld, dus een
                 # vastgelopen speler zou hier anders uren blijven hangen. Als de
@@ -1704,9 +1737,7 @@ class SessionManager:
                     )
                     # De speler stond hier nog in mode=play, dus niet alleen de
                     # stroom eraf: ook stoppen en de wachtrij leegmaken.
-                    self._release_mid_track(player_id)
-                    self.state_store.stop_session(player_id)
-                    self._clear_runtime_state(player_id)
+                    self._finalize_stop_after_track(player_id, "not progressing")
                 elif mode in {"pause", "stop"}:
                     self._clear_playback_progress_state(player_id)
                 continue
@@ -2433,6 +2464,16 @@ class SessionManager:
 
         idle_reset_after = self.config.receiver_reset_after_idle_seconds
         last_playback = self._last_playback_at.get(resolved_player_id)
+        if last_playback is None:
+            # Net herstart van de engine (of deze speler nog niet gezien): gebruik de
+            # activiteit die de onderhoudslus in de state-db heeft opgeslagen. Zonder
+            # dit leek elke speler "uren stil" en resetten we de receiver onnodig - en
+            # juist dat lokte een skip-storm uit (2026-12-06, 13:37 Kantoor).
+            opgeslagen = self.state_store.player_activity(resolved_player_id) or {}
+            laatste_activiteit = opgeslagen.get("last_active_at")
+            if laatste_activiteit:
+                last_playback = float(laatste_activiteit)
+                self._last_playback_at[resolved_player_id] = last_playback
         receiver_gereset = False
         if idle_reset_after > 0 and not was_powered_off and (
             last_playback is None or time.time() - last_playback > idle_reset_after
@@ -2515,14 +2556,17 @@ class SessionManager:
             }
 
         if when in {"track", "end-of-track", "after-track", "after_current_track"}:
-            # Laat het huidige nummer afspelen en knip de rest van de wachtrij af.
-            # De sessie blijft staan met een vlag; de onderhoudslus zet de speler
-            # uit zodra het nummer klaar is, zodat de bridge het Cast-apparaat
-            # meteen loslaat (anders blijft het scherm 30 s op de receiver staan).
+            # Laat het huidige nummer afspelen en stop daarna.
+            #
+            # De wachtrij wordt meteen teruggeknipt tot het nummer dat nu speelt.
+            # Dat is meteen zichtbaar in LMS ("hij gaat stoppen") en het volgende
+            # nummer kan daardoor niet meer beginnen - er is niets meer na dit
+            # nummer. Daarna zet de waker (of de onderhoudslus) de speler uit op
+            # het moment dat dit nummer klaar is.
             with self._session_lock:
-                kept = self._trim_queue_to_current_track(pid)
                 status = self.lms.status(pid)
-                if str(status.get("mode") or "").lower() in {"stop", "pause"}:
+                mode = str(status.get("mode") or "").lower()
+                if mode in {"stop", "pause"}:
                     # Er speelt niets meer, dus er valt niets af te maken: meteen afronden.
                     try:
                         self.lms.power_off(pid)
@@ -2535,15 +2579,34 @@ class SessionManager:
                         "player_name": player["name"],
                         "stopped": True,
                         "after_current_track": False,
-                        "tracks_left_in_queue": kept,
+                        "tracks_left_in_queue": int(status.get("playlist_tracks") or 0),
                     }
+
+                index = int(status.get("playlist_cur_index") or 0)
+                # Meteen afknippen tot het huidige nummer: zichtbaar in LMS en het
+                # volgende nummer kan niet meer beginnen. De index blijft gelijk
+                # (we verwijderen alleen wat erachter staat).
+                behouden = self._trim_queue_to_current_track(pid, index)
+                self._stop_after_index[pid] = index
                 self.state_store.set_stop_after_track(pid, True)
+                seconds_left = self._seconds_left(pid)
+                if seconds_left is not None:
+                    self._schedule_stop_after_track(pid, seconds_left)
+                LOGGER.info(
+                    "Stop after the current track on %s (index %s, nog %s s); wachtrij teruggebracht tot %s nummer.",
+                    pid,
+                    index,
+                    "?" if seconds_left is None else f"{seconds_left:.0f}",
+                    behouden,
+                )
                 return {
                     "player_id": pid,
                     "player_name": player["name"],
                     "stopped": True,
                     "after_current_track": True,
-                    "tracks_left_in_queue": kept,
+                    "current_index": index,
+                    "seconds_left": seconds_left,
+                    "tracks_left_in_queue": behouden,
                 }
 
         self.state_store.stop_session(pid)
@@ -2850,11 +2913,17 @@ class SessionManager:
         player_id: Optional[str],
         room: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Eén knop, drie toestanden; de engine is de enige die de stand kent.
+        """Één knop, drie standen - puur op de vlag in de sessie.
 
-        - geen sessie            -> playlist starten            (state: playing)
-        - sessie, geen vlag      -> stoppen na dit nummer       (state: stopping_after_track)
-        - sessie met vlag        -> direct alles stoppen        (state: stopped)
+        - geen sessie        -> playlist starten                (state: playing)
+        - sessie, geen vlag  -> stoppen na dit nummer           (state: stopping_after_track)
+        - sessie met vlag    -> direct alles stoppen            (state: stopped)
+
+        Er wordt hier niets gemeten of gegokt: de vorige poging keek naar `mode` om
+        te raden of de stop al klaar was, en dat maakte de knop onvoorspelbaar
+        (2026-12-06: een druk startte een nieuwe lijst terwijl er nog gespeeld
+        werd). Zodra het laatste nummer klaar is, ruimt de engine de sessie zelf op
+        (timer + onderhoudslus), dus de volgende druk start gewoon weer.
 
         Met `room` (en zonder speler) bepaalt de engine welke speler van die kamer
         de knop krijgt.
@@ -2883,103 +2952,150 @@ class SessionManager:
             }
 
         if session.get("stop_after_track"):
-            # Er wacht nog een stop. Speelt de speler écht nog? Dan is deze druk de
-            # "nu direct stoppen"-actie. Speelt hij niet meer, dan is de stop al
-            # afgerond en verwacht de gebruiker dat de knop weer start - een harde
-            # stop zou alleen de wachtrij leeggooien en niets laten horen.
-            # Niet alleen naar `mode` kijken: een CastBridge-speler die zijn
-            # wachtrij heeft leeggespeeld blijft soms `mode=play` melden terwijl de
-            # tijd allang stil staat. Daarom meten we of de tijd nog vooruitloopt.
-            if self._is_playing_now(pid):
-                self.hard_stop(pid)
-                return {
-                    "player_id": pid,
-                    "player_name": player["name"],
-                    "playlist": session["playlist_name"],
-                    "state": "stopped",
-                    "stop_pending": False,
-                }
-
-            target_playlist = playlist_name or session["playlist_name"]
-            LOGGER.info(
-                "Toggle on %s while a stop was pending but the playback is finished; starting %s again.",
-                pid,
-                target_playlist,
-            )
-            self.state_store.stop_session(pid)
-            self._clear_runtime_state(pid)
-            self.start_playlist(target_playlist, player_name, pid)
+            self.hard_stop(pid)
             return {
                 "player_id": pid,
                 "player_name": player["name"],
-                "playlist": target_playlist,
-                "state": "playing",
+                "playlist": session["playlist_name"],
+                "state": "stopped",
                 "stop_pending": False,
             }
 
-        self.stop_playlist(player_name, pid, "track")
+        # Sessie zonder vlag: stop na dit nummer. Speelt er niets meer, dan rondt
+        # stop_playlist het meteen af (speler uit, sessie weg).
+        result = self.stop_playlist(player_name, pid, "track")
+        na_nummer = bool(result.get("after_current_track"))
         return {
             "player_id": pid,
             "player_name": player["name"],
             "playlist": session["playlist_name"],
-            "state": "stopping_after_track",
-            "stop_pending": True,
+            "state": "stopping_after_track" if na_nummer else "stopped",
+            "stop_pending": na_nummer,
         }
 
-    def _is_playing_now(self, player_id: str, sample_seconds: float = 1.5) -> bool:
-        """True als de speler nu écht afspeelt: mode=play én de tijd loopt door.
+    def _finalize_stop_after_track(self, player_id: str, reason: str) -> None:
+        """Rondt "stop na dit nummer" af: stoppen, wachtrij leeg, speler uit, sessie weg.
 
-        Alleen naar `mode` kijken is niet genoeg. Een CastBridge-speler die zijn
-        wachtrij heeft leeggespeeld blijft soms `mode=play` melden met de tijd
-        stil op het einde; een druk op de knop zou dan een harde stop doen in
-        plaats van opnieuw beginnen.
+        Stoppen én de wachtrij leegmaken (niet alleen `power 0`): anders blijft er
+        een half-geopende stream achter die LMS bij de volgende start heropent.
         """
+        session = self.state_store.get_session(player_id)
+        if session is None or not session.get("stop_after_track"):
+            return
+
+        with self._session_lock:
+            LOGGER.info(
+                "Player %s powered off after the last track (%s); the Cast device is released.",
+                player_id,
+                reason,
+            )
+            self._release_mid_track(player_id)
+            self.state_store.stop_session(player_id)
+            self._clear_runtime_state(player_id)
+
+    def _schedule_stop_after_track(self, player_id: str, seconds: float) -> None:
+        """Start een waker die het einde van het nummer nauwkeurig afwacht.
+
+        Niet met één timer op `seconds + 1`: dan kan LMS al naar het volgende
+        nummer zijn doorgeschoven en hoor je dat nummer heel even (2026-12-06,
+        Kantoor). De waker kijkt een paar keer per seconde naar de lichte status
+        en rondt af zodra het nummer op zijn einde is.
+        """
+        timer = threading.Timer(max(seconds - 2.0, 0.0), self._watch_stop_after_track, args=(player_id,))
+        timer.daemon = True
+        self._stop_after_timers = self._stop_after_timers[-20:] + [timer]
+        timer.start()
+
+    def _watch_stop_after_track(self, player_id: str, maximaal_seconden: float = 900.0) -> None:
+        start = time.time()
+        while time.time() - start < maximaal_seconden:
+            session = self.state_store.get_session(player_id)
+            if session is None or not session.get("stop_after_track"):
+                return
+
+            try:
+                status = self.lms.status_brief(player_id)
+            except RequestError:
+                time.sleep(0.5)
+                continue
+
+            mode = str(status.get("mode") or "").lower()
+            index = int(status.get("playlist_cur_index") or 0)
+            position = float(status.get("time") or 0.0)
+            duration = float(status.get("duration") or 0.0)
+            verwacht = self._stop_after_index.get(player_id)
+
+            if mode != "play":
+                self._finalize_stop_after_track(player_id, f"mode={mode or 'onbekend'}")
+                return
+            if verwacht is not None and index != verwacht:
+                self._finalize_stop_after_track(player_id, "next track started")
+                return
+            if duration > 0 and position >= duration - 0.4:
+                self._finalize_stop_after_track(player_id, "einde van het nummer")
+                return
+
+            time.sleep(0.4)
+
+        LOGGER.info(
+            "Waker voor stop-na-het-nummer van %s gestopt zonder einde; de onderhoudslus neemt het over.",
+            player_id,
+        )
+
+    def _stop_after_track_timer(self, player_id: str) -> None:
+        """Vangnet: kijk één keer of de stop afgerond kan worden."""
+        session = self.state_store.get_session(player_id)
+        if session is None or not session.get("stop_after_track"):
+            return
+
         try:
-            first = self.lms.status(player_id)
+            status = self.lms.status_brief(player_id)
         except RequestError:
-            return False
+            return
 
-        if str(first.get("mode") or "").lower() != "play":
-            return False
+        verwacht = self._stop_after_index.get(player_id)
+        current = int(status.get("playlist_cur_index") or 0)
+        mode = str(status.get("mode") or "").lower()
+        if mode != "play" or (verwacht is not None and current != verwacht):
+            self._finalize_stop_after_track(player_id, "vangnet")
+            return
 
-        power = first.get("power")
-        if power is not None and int(power) == 0:
-            return False
+        self._watch_stop_after_track(player_id)
 
-        first_time = float(first.get("time") or 0.0)
-        time.sleep(max(sample_seconds, 0.0))
-
-        try:
-            second = self.lms.status(player_id)
-        except RequestError:
-            return False
-
-        if str(second.get("mode") or "").lower() != "play":
-            return False
-
-        return float(second.get("time") or 0.0) > first_time + 0.5
-
-    def _trim_queue_to_current_track(self, player_id: str) -> int:
+    def _trim_queue_to_current_track(self, player_id: str, current_index: Optional[int] = None) -> int:
         """Laat alleen het huidige nummer in de wachtrij staan.
 
         Returns het aantal tracks dat overblijft (0 als er niets speelt).
+
+        We verwijderen van achteren naar voren zodat de huidige index blijft
+        kloppen en het lopende nummer ongemoeid blijft.
         """
-        status = self.lms.status(player_id)
-        total = int(status.get("playlist_tracks") or 0)
-        index = int(status.get("playlist_cur_index") or 0)
+        if current_index is None:
+            try:
+                status = self.lms.status_brief(player_id)
+            except RequestError:
+                return 0
+            current_index = int(status.get("playlist_cur_index") or 0)
+            total = int(status.get("playlist_tracks") or 0)
+        else:
+            try:
+                total = int(self.lms.status_brief(player_id).get("playlist_tracks") or 0)
+            except RequestError:
+                total = 0
 
         if total <= 0:
             return 0
 
-        # Van achteren naar voren verwijderen, zodat de huidige index blijft kloppen.
-        for position in range(total - 1, index, -1):
+        for position in range(total - 1, current_index, -1):
             try:
                 self.lms.delete_track_at_index(player_id, position)
             except RequestError as exc:
-                LOGGER.warning("Kon track %s niet uit de wachtrij van %s verwijderen: %s", position, player_id, exc)
+                LOGGER.warning(
+                    "Kon track %s niet uit de wachtrij van %s verwijderen: %s", position, player_id, exc
+                )
                 break
 
-        return index + 1
+        return min(current_index + 1, total)
 
     def _seconds_left(self, player_id: str) -> Optional[float]:
         """Hoeveel seconden het huidige nummer nog duurt (None = onbekend)."""
