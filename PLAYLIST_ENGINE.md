@@ -333,6 +333,13 @@ queue of every player that is actually playing (`mode=play`). Players that are o
 paused or not connected to LMS are skipped, so an announcement never wakes a room up.
 Optional `player_name` or `room` limits it to one player or room.
 
+Add `"immediate": true` to interrupt: the track is inserted as next and the track that
+is currently playing is skipped, so the announcement starts right away (alarm, doorbell).
+
+```text
+Body: {"track_id": 5263, "immediate": true}
+```
+
 Response:
 
 ```json

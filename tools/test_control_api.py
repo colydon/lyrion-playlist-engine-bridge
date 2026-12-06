@@ -29,8 +29,15 @@ class FakeLms(BaseHTTPRequestHandler):
         "aa:aa": {"mode": "stop", "power": 1, "mixer volume": 40, "playlist_tracks": 0, "playlist_cur_index": 0, "time": 0},
         "bb:bb": {"mode": "play", "power": 1, "mixer volume": 42, "playlist_tracks": 6, "playlist_cur_index": 1, "time": 12.0},
     }
+    # Wachtrij per speler, zodat insert en "playlist index" echt iets veranderen.
+    queues = {
+        "aa:aa": [101, 102, 103],
+        "bb:bb": [201, 202, 203, 204, 205, 206],
+    }
     commands = []
     frozen = False
+    delay_insert = 0
+    pending = []
 
     def do_POST(self):
         length = int(self.headers.get("Content-Length") or 0)
@@ -45,7 +52,26 @@ class FakeLms(BaseHTTPRequestHandler):
             # er echt nog iets speelt (zie _is_playing_now).
             if FakeLms.state[ref].get("mode") == "play" and not FakeLms.frozen:
                 FakeLms.state[ref]["time"] = round(float(FakeLms.state[ref].get("time") or 0) + 1.5, 2)
-            body = {"result": dict(FakeLms.state[ref], connected=1)}
+            # Een "trage" insert komt pas na een paar status-opvragingen in de wachtrij.
+            for item in list(FakeLms.pending):
+                item[2] -= 1
+                if item[2] <= 0:
+                    FakeLms.pending.remove(item)
+                    position = int(FakeLms.state[item[0]].get("playlist_cur_index") or 0) + 1
+                    FakeLms.queues.setdefault(item[0], []).insert(position, item[1])
+            queue = FakeLms.queues.get(ref, [])
+            loop = [{"playlist index": index, "id": track_id} for index, track_id in enumerate(queue[:20])]
+            FakeLms.state[ref]["playlist_tracks"] = len(queue)
+            body = {"result": dict(FakeLms.state[ref], connected=1, playlist_loop=loop)}
+        elif params[0] == "playlistcontrol" and params[1] == "cmd:insert":
+            track_id = int(str(params[2]).split(":")[-1])
+            if FakeLms.delay_insert > 0:
+                FakeLms.pending.append([ref, track_id, FakeLms.delay_insert])
+                FakeLms.delay_insert = 0
+            else:
+                position = int(FakeLms.state[ref].get("playlist_cur_index") or 0) + 1
+                FakeLms.queues.setdefault(ref, []).insert(position, track_id)
+            body = {"result": {}}
         elif params[0] == "mixer" and params[1] == "volume":
             value = params[2]
             current = FakeLms.state[ref]["mixer volume"]
@@ -67,8 +93,12 @@ class FakeLms(BaseHTTPRequestHandler):
             FakeLms.state[ref]["mode"] = "play"
             body = {"result": {}}
         elif params[0] == "playlist" and params[1] == "index":
-            step = int(params[2])
-            FakeLms.state[ref]["playlist_cur_index"] += 1 if step > 0 else -1
+            step = str(params[2])
+            current = int(FakeLms.state[ref].get("playlist_cur_index") or 0)
+            if step.startswith(("+", "-")):
+                FakeLms.state[ref]["playlist_cur_index"] = current + int(step)
+            else:
+                FakeLms.state[ref]["playlist_cur_index"] = int(step)
             body = {"result": {}}
         else:
             body = {"result": {}}
@@ -93,6 +123,7 @@ def build_engine(port: int) -> pe.PlaylistEngineApp:
         """
         create table tracks (id integer primary key, title text, audio integer);
         insert into tracks (id, title, audio) values (4242, 'Omroepbericht', 1);
+        insert into tracks (id, title, audio) values (5150, 'Deurbel', 1);
         """
     )
     library.commit()
@@ -191,6 +222,46 @@ def main() -> int:
         str(FakeLms.commands),
     )
     check("announce geeft de titel terug", announcement["title"] == "Omroepbericht", str(announcement["title"]))
+    check("announce is standaard niet immediate", announcement["immediate"] is False, str(announcement["immediate"]))
+    check(
+        "announce slaat zonder immediate niets over",
+        not any(ref == "bb:bb" and params[:2] == ["playlist", "index"] for ref, params in FakeLms.commands),
+        str(FakeLms.commands),
+    )
+
+    # immediate: nummer als volgende zetten én het huidige overslaan.
+    FakeLms.state["aa:aa"]["mode"] = "stop"
+    FakeLms.state["bb:bb"]["mode"] = "play"
+    FakeLms.commands.clear()
+    urgent = manager.announce_track(4242, immediate=True)
+    check("announce immediate meldt immediate", urgent["immediate"] is True, str(urgent["immediate"]))
+    cur = int(FakeLms.state["bb:bb"]["playlist_cur_index"])
+    check(
+        "announce immediate springt naar de aankondiging",
+        FakeLms.queues["bb:bb"][cur] == 4242 and ("bb:bb", ["playlist", "index", cur]) in FakeLms.commands,
+        str(FakeLms.commands),
+    )
+    check("announce immediate markeert de skip", "bb:bb" in manager._expected_skip_until)
+    check(
+        "announce immediate slaat een stilstaande speler over",
+        not any(ref == "aa:aa" and params[:2] == ["playlist", "index"] for ref, params in FakeLms.commands),
+        str(FakeLms.commands),
+    )
+
+    # De insert kan bij LMS nog niet verwerkt zijn op het moment dat de sprong gaat
+    # (twee losse verzoeken). De engine moet daarop wachten en het juiste nummer pakken.
+    FakeLms.state["bb:bb"].update({"mode": "play"})
+    FakeLms.delay_insert = 2
+    FakeLms.commands.clear()
+    late = manager.announce_track(5150, immediate=True)
+    check("announce immediate wacht op een trage insert", late["immediate"] is True, str(late))
+    check("announce immediate meldt geen fout bij trage insert", late["failed"] == [], str(late["failed"]))
+    late_cur = int(FakeLms.state["bb:bb"]["playlist_cur_index"])
+    check(
+        "announce immediate speelt de deurbel ook bij trage insert",
+        FakeLms.queues["bb:bb"][late_cur] == 5150,
+        str(FakeLms.queues["bb:bb"][:8]),
+    )
 
     try:
         manager.announce_track(999999)
@@ -411,6 +482,8 @@ def check_http(app) -> None:
         announcement["ok"] is True and announcement["track_id"] == 4242,
         str(announcement),
     )
+    urgent = json.loads(call("/api/announce?track_id=4242&immediate=true"))
+    check("/api/announce immediate via query", urgent["immediate"] is True, str(urgent.get("immediate")))
 
     try:
         call("/api/zone?room=Kantoor", token=False)

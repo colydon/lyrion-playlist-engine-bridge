@@ -2689,6 +2689,7 @@ class SessionManager:
         track_id: Any,
         player_name: Optional[str] = None,
         room: Optional[str] = None,
+        immediate: bool = False,
     ) -> Dict[str, Any]:
         """Zet één nummer als *volgende* in de wachtrij van elke spelende speler.
 
@@ -2700,6 +2701,9 @@ class SessionManager:
           en staan met een reden in `skipped`.
         - Zonder `player_name`/`room` gaat het naar álle spelende spelers; met
           één van beide alleen naar die speler/kamer.
+        - `immediate` (standaard false): het nummer wordt direct na het huidige
+          nummer gezet en dat huidige nummer wordt overgeslagen, zodat de
+          aankondiging meteen begint. Bedoeld voor alarmen en de deurbel.
         - Het nummer wordt niet gepland als het track_id onbekend is (404).
         """
         try:
@@ -2754,12 +2758,25 @@ class SessionManager:
                 failed.append({"player_name": name, "player_id": pid, "error": str(exc)})
                 continue
 
-            inserted.append({"player_name": name, "player_id": pid})
+            entry = {"player_name": name, "player_id": pid}
+            if immediate:
+                entry["immediate"] = self._start_announcement_now(pid, wanted)
+                if not entry["immediate"]:
+                    failed.append(
+                        {
+                            "player_name": name,
+                            "player_id": pid,
+                            "error": "kon niet naar de aankondiging springen",
+                        }
+                    )
+
+            inserted.append(entry)
 
         LOGGER.info(
-            "Announcement track %s (%s): %d inserted, %d skipped, %d failed",
+            "Announcement track %s (%s, %s): %d inserted, %d skipped, %d failed",
             wanted,
             title,
+            "immediate" if immediate else "after current track",
             len(inserted),
             len(skipped),
             len(failed),
@@ -2768,10 +2785,63 @@ class SessionManager:
             "ok": True,
             "track_id": wanted,
             "title": title,
+            "immediate": bool(immediate),
             "inserted": inserted,
             "skipped": skipped,
             "failed": failed,
         }
+
+    def _start_announcement_now(self, player_id: str, track_id: int, attempts: int = 5) -> bool:
+        """Spring naar de net toegevoegde aankondiging en controleer dat hij speelt.
+
+        `cmd:insert` en de sprong zijn twee losse LMS-verzoeken; die kunnen elkaar
+        net kruisen (de insert is dan nog niet verwerkt terwijl de sprong al gaat),
+        waardoor de speler voorbij de aankondiging schiet. Daarom zoeken we de
+        aankondiging op in de wachtrij en springen we naar díe index, met een
+        controle dat hij daarna ook echt als huidige track staat.
+        """
+        for _ in range(max(attempts, 1)):
+            try:
+                status = self.lms.status(player_id)
+            except RequestError:
+                return False
+
+            current = int(status.get("playlist_cur_index") or 0)
+            target: Optional[int] = None
+            for item in status.get("playlist_loop") or []:
+                if str(item.get("id")) != str(int(track_id)):
+                    continue
+                index = int(item.get("playlist index") or 0)
+                if index >= current and (target is None or index < target):
+                    target = index
+
+            if target is None:
+                # De insert is nog niet zichtbaar in de wachtrij; even wachten.
+                time.sleep(0.25)
+                continue
+
+            if target == current:
+                # Hij staat al te spelen.
+                self._mark_remote_skip(player_id)
+                return True
+
+            # Eerst de skip markeren, dan springen: anders ziet de onderhoudslus de
+            # sprong als skip-storm en power-cyclet hij de Cast-receiver.
+            self._mark_remote_skip(player_id)
+            try:
+                self.lms.play_index(player_id, target)
+            except RequestError:
+                return False
+
+            time.sleep(0.35)
+            try:
+                check = self.lms.status(player_id)
+            except RequestError:
+                return False
+            if int(check.get("playlist_cur_index") or -1) == target:
+                return True
+
+        return False
 
     def toggle_playlist(
         self,
@@ -3126,10 +3196,15 @@ class PlaylistApiHandler(BaseHTTPRequestHandler):
                 track_id = self._param(payload, query, "track_id", required=True)
                 player_name = self._param(payload, query, "player_name")
                 room = self._param(payload, query, "room")
+                immediate = bool(self._param_bool(payload, query, "immediate"))
                 LOGGER.info(
-                    "Announce request: track_id=%s player_name=%s room=%s", track_id, player_name, room
+                    "Announce request: track_id=%s player_name=%s room=%s immediate=%s",
+                    track_id,
+                    player_name,
+                    room,
+                    immediate,
                 )
-                result = self.engine.session_manager.announce_track(track_id, player_name, room)
+                result = self.engine.session_manager.announce_track(track_id, player_name, room, immediate)
                 json_response(self, HTTPStatus.OK, result)
                 return
 

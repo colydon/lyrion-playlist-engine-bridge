@@ -779,6 +779,23 @@ de wachtrij van elke speler die nu echt afspeelt (mode=play). Spelers die uit
 staan, gepauzeerd zijn of niet verbonden zijn worden overgeslagen - die gaan dus
 niet aan van een aankondiging.
 
+Met "immediate": true wordt het nummer wél meteen gedraaid: het wordt als
+volgende in de wachtrij gezet en het nummer dat nu speelt wordt overgeslagen.
+Handig voor een alarm of de deurbel.
+    Body: {"track_id": 5263, "immediate": true}
+(ook goed: "immediate": 1 | "true" | "yes"; de query-vorm mag ook:
+ /api/announce?track_id=5263&immediate=true)
+
+De engine springt niet blind "één verder": invoegen en doorschuiven zijn twee
+losse LMS-verzoeken en die kunnen elkaar net kruisen (de insert is dan nog niet
+verwerkt en de speler schiet voorbij de aankondiging). Daarom zoekt hij de
+aankondiging op in de wachtrij, springt naar die index en controleert daarna of
+hij ook echt speelt - met een paar pogingen. Lukt dat niet, dan staat de speler
+met een fout in "failed" en blijft het nummer gewoon in de wachtrij staan.
+Let op: staat er een "stop na dit nummer" open op die speler, dan knipt de engine
+de wachtrij weer af en hoor je de aankondiging niet; zonder immediate blijft die
+stop gewoon gelden.
+
 Response:
     {"ok":true,"track_id":5263,"title":"Omroepbericht",
      "inserted":[{"player_name":"Kantoor","player_id":"..."}],
