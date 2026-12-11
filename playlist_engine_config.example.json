@@ -28,6 +28,7 @@
     "player_recovery_grace_seconds": 45,
     "player_recovery_cooldown_seconds": 120,
     "receiver_reset_after_idle_seconds": 1800,
+    "auto_resume_after_suspend_seconds": 25,
     "queue_pruning_enabled": true,
     "queue_prune_keep_played_tracks": 2,
     "queue_prune_min_tracks": 10
@@ -229,5 +230,6 @@
       "exempt_from_min_rating": true,
       "exempt_from_tempo_rules": true
     }
-  }
+  },
+  "keep_powered_on": ["KantoorSpeaker"]
 }

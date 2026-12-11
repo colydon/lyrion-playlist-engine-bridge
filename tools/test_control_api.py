@@ -397,6 +397,65 @@ def main() -> int:
     # onderhoudslus heeft tijdens deze tests al het een en ander genoteerd.
     manager._activity_note_at.clear()
 
+    # Speler in `keep_powered_on` blijft aan na een stop (geen power 0).
+    import dataclasses
+
+    originele_config = manager.config
+    manager.config = dataclasses.replace(originele_config, keep_powered_on=["laptop"])
+    FakeLms.state["bb:bb"].update({"mode": "play"})
+    maak_sessie("bb:bb", stop_flag=True)
+    FakeLms.commands.clear()
+    manager.toggle_playlist("DagAvondMix", "Laptop", "bb:bb")
+    check(
+        "speler in keep_powered_on blijft aan",
+        ("bb:bb", ["power", "0"]) not in FakeLms.commands,
+        str(FakeLms.commands),
+    )
+    manager.config = originele_config
+
+    # Hervatten na een onderbreking van buitenaf: zelfde nummer, zelfde positie.
+    FakeLms.state["bb:bb"].update({"mode": "stop", "power": 1, "playlist_cur_index": 0})
+    maak_sessie("bb:bb")
+    manager._suspend_point["bb:bb"] = {"index": 2, "position": 42.0, "at": time.time()}
+    FakeLms.commands.clear()
+    hervat = manager.resume_suspended("Laptop", "bb:bb")
+    check("resume meldt hervat", hervat["resumed"] is True, str(hervat))
+    check("resume kiest het juiste nummer", ("bb:bb", ["playlist", "index", 2]) in FakeLms.commands, str(FakeLms.commands))
+    check("resume zoekt de positie op", any(ref == "bb:bb" and params[0] == "time" for ref, params in FakeLms.commands), str(FakeLms.commands))
+    check("resume start de weergave", ("bb:bb", ["play"]) in FakeLms.commands, str(FakeLms.commands))
+
+    # Niets te hervatten zonder sessie.
+    gestart.clear()
+    manager.state_store.stop_session("bb:bb")
+    try:
+        manager.resume_suspended("Laptop", "bb:bb")
+        geen_sessie = False
+    except pe.RequestError as exc:
+        geen_sessie = exc.status == 404
+    check("resume zonder sessie geeft 404", geen_sessie)
+
+    # Automatisch hervatten na een onderbreking (mode=stop, wachtrij intact).
+    FakeLms.state["bb:bb"].update({"mode": "stop", "power": 1, "playlist_cur_index": 1})
+    maak_sessie("bb:bb")
+    manager._suspend_point["bb:bb"] = {"index": 1, "position": 33.0, "at": time.time()}
+    manager._self_stop_until.pop("bb:bb", None)
+    FakeLms.commands.clear()
+    manager._auto_resume("bb:bb")
+    check("auto-resume hervat", ("bb:bb", ["play"]) in FakeLms.commands, str(FakeLms.commands))
+
+    # Maar niet als de engine zelf net gestopt heeft.
+    FakeLms.state["bb:bb"].update({"mode": "stop"})
+    maak_sessie("bb:bb")
+    manager._self_stop_until["bb:bb"] = time.time() + 60
+    FakeLms.commands.clear()
+    manager._auto_resume("bb:bb")
+    check(
+        "auto-resume wacht na een eigen stop",
+        ("bb:bb", ["play"]) not in FakeLms.commands,
+        str(FakeLms.commands),
+    )
+    manager._self_stop_until.pop("bb:bb", None)
+
     # Kantoor gaat spelen, Laptop stopt: nu moet Kantoor gekozen worden.
     FakeLms.state["aa:aa"].update({"mode": "play", "playlist_tracks": 4})
     FakeLms.state["bb:bb"].update({"mode": "stop"})

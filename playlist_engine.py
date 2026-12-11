@@ -177,6 +177,13 @@ class EngineConfig:
     # _parse_genre_rules. Wordt gebruikt voor genres die binnen een sessie
     # opnieuw langs mogen komen, zoals Nieuwjaar (max 1 per uur).
     genre_rules: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    # Spelers die na een stop aan mogen blijven (geen `power 0`). Voor een
+    # Cast-speaker zonder scherm scheelt dat een nieuwe LAUNCH van de receiver -
+    # en dus het opstartgeluidje van het apparaat. Namen (case-insensitive).
+    keep_powered_on: List[str] = field(default_factory=list)
+    # 0 = uit. Groter dan 0: hervat een sessie die van buitenaf gestopt is na
+    # zoveel seconden op dezelfde positie (zie _schedule_auto_resume).
+    auto_resume_after_suspend_seconds: int = 0
 
     @classmethod
     def load(cls, config_path: Path) -> "EngineConfig":
@@ -291,6 +298,10 @@ class EngineConfig:
             playlists=playlist_catalog,
             rooms=rooms,
             genre_rules=cls._parse_genre_rules(raw.get("genre_rules", {})),
+            keep_powered_on=[
+                str(name).strip().lower() for name in raw.get("keep_powered_on", []) if str(name).strip()
+            ],
+            auto_resume_after_suspend_seconds=max(0, int(engine.get("auto_resume_after_suspend_seconds", 0))),
         )
 
     def room_definition(self, name: str) -> Optional[RoomDefinition]:
@@ -778,6 +789,10 @@ class LmsClient:
 
     def play_index(self, player_id: str, index: int) -> None:
         self._request(player_id, ["playlist", "index", max(0, int(index))])
+
+    def seek(self, player_id: str, seconds: float) -> None:
+        """Spring naar een positie in het huidige nummer (LMS: time)."""
+        self._request(player_id, ["time", round(max(0.0, float(seconds)), 1)])
 
     def delete_track_at_index(self, player_id: str, index: int) -> None:
         self._request(player_id, ["playlist", "delete", max(0, int(index))])
@@ -1292,6 +1307,17 @@ class SessionManager:
         # uitstaand apparaat soms achter, en dan zou een tweede druk op dezelfde
         # toets de verkeerde kant op redeneren.
         self._mute_state: Dict[str, tuple] = {}
+        # Waar de weergave stond toen een sessie van buitenaf gestopt werd
+        # (deurbel/live-feed op de Cast-speler). Wordt gebruikt door
+        # /api/resume om op dezelfde plek verder te gaan.
+        self._suspend_point: Dict[str, Dict[str, float]] = {}
+        self._auto_resume_timers: List[threading.Timer] = []
+        # Laatst gezien speelpositie per speler (voor als de onderbreking pas
+        # opgemerkt wordt als de speler al op stop/0 staat).
+        self._last_known_position: Dict[str, float] = {}
+        # Als de engine zelf net gestopt heeft (power-cycle, release) mag de
+        # automatische hervatting niet meteen weer aanzetten.
+        self._self_stop_until: Dict[str, float] = {}
         # "Stop na dit nummer": bij welke queue-index de stop is aangevraagd. De
         # wachtrij wordt niet afgeknipt (dat laat een CastBridge het huidige
         # nummer opnieuw beginnen); zodra de index verandert of de timer afgaat,
@@ -1322,6 +1348,8 @@ class SessionManager:
         self._skip_storm.pop(player_id, None)
         self._expected_skip_until.pop(player_id, None)
         self._mute_state.pop(player_id, None)
+        self._suspend_point.pop(player_id, None)
+        self._last_known_position.pop(player_id, None)
         self._stop_after_index.pop(player_id, None)
 
     def _can_attempt_recovery(self, player_id: str, now: float) -> bool:
@@ -1360,6 +1388,9 @@ class SessionManager:
         blijft staan: het Cast-apparaat heeft dan zelf een vastgelopen sessie
         en reageert niet meer op een gewone play/index.
         """
+        # Dit is een engine-eigen stop; de automatische hervatting mag hier niet
+        # doorheen fietsen.
+        self._self_stop_until[player_id] = time.time() + 120.0
         try:
             self.lms.power_off(player_id)
             time.sleep(4.0)
@@ -1384,7 +1415,28 @@ class SessionManager:
         except RequestError as exc:
             LOGGER.warning("Could not reset the receiver of %s: %s", player_id, exc)
 
-    def _release_mid_track(self, player_id: str) -> None:
+    def _switch_off(self, player_id: str, player_name: Optional[str] = None) -> None:
+        """Zet de speler uit, behalve als hij in `keep_powered_on` staat.
+
+        Een Cast-speaker zonder scherm heeft niets aan `power 0`: de bridge laat
+        het apparaat dan los en bij de volgende start moet de receiver opnieuw
+        gelanceerd worden - en dan hoort de JBL zijn opstartgeluidje (de "pling").
+        Door hem aan te laten blijft de Cast-sessie in leven.
+        """
+        naam = str(player_name or "").strip().lower()
+        if naam and naam in self.config.keep_powered_on:
+            LOGGER.info(
+                "Player %s (%s) blijft aan na de stop; zo hoeft de receiver niet opnieuw te starten.",
+                player_id,
+                player_name,
+            )
+            return
+        try:
+            self.lms.power_off(player_id)
+        except RequestError as exc:
+            LOGGER.warning("Could not power off %s: %s", player_id, exc)
+
+    def _release_mid_track(self, player_id: str, player_name: Optional[str] = None) -> None:
         """Zet een speler die nog midden in een nummer staat netjes uit.
 
         Alleen `power 0` laat in LMS een half-geopende stream achter. Bij de
@@ -1402,10 +1454,8 @@ class SessionManager:
             self.lms.clear_queue(player_id)
         except RequestError as exc:
             LOGGER.warning("Could not clear the queue of %s: %s", player_id, exc)
-        try:
-            self.lms.power_off(player_id)
-        except RequestError as exc:
-            LOGGER.warning("Could not power off %s: %s", player_id, exc)
+        self._switch_off(player_id, player_name)
+        self._self_stop_until[player_id] = time.time() + 60.0
 
     def _recover_stalled_playback(
         self,
@@ -1768,12 +1818,26 @@ class SessionManager:
             if mode in {"pause", "stop"} and queue_intact and not recovered_after_disconnect:
                 self._clear_playback_progress_state(player_id)
                 suspend_reason = f"{mode}_with_queue"
+                # Bewaar waar de weergave stond, zodat een onderbreking van buiten
+                # (deurbel/live-feed) later op dezelfde plek hervat kan worden.
+                # De status op dit moment is often al "stop met tijd 0" (de speler
+                # is dan al door de feed overgenomen); dan gebruiken we de laatst
+                # bekende positie uit de vorige ronde.
+                positie = playback_time if playback_time > 3.0 else self._last_known_position.get(player_id, 0.0)
+                if positie > 3.0:
+                    self._suspend_point[player_id] = {
+                        "index": current_index,
+                        "position": positie,
+                        "at": now,
+                    }
                 if self._manual_suspend_reason.get(player_id) != suspend_reason:
                     LOGGER.info(
                         "Keeping managed session for %s suspended because player state is mode=%s with queue intact.",
                         player_id,
                         mode,
                     )
+                    if self.config.auto_resume_after_suspend_seconds > 0:
+                        self._schedule_auto_resume(player_id, self.config.auto_resume_after_suspend_seconds)
                 self._manual_suspend_reason[player_id] = suspend_reason
                 self._empty_queue_since.pop(player_id, None)
                 continue
@@ -1875,6 +1939,7 @@ class SessionManager:
                 )
                 if playback_time > 1.0:
                     self._last_playback_at[player_id] = now
+                    self._last_known_position[player_id] = playback_time
                 self._prune_played_queue_entries(player_id, current_index)
             elif mode in {"pause", "stop"}:
                 self._clear_playback_progress_state(player_id)
@@ -2568,10 +2633,7 @@ class SessionManager:
                 mode = str(status.get("mode") or "").lower()
                 if mode in {"stop", "pause"}:
                     # Er speelt niets meer, dus er valt niets af te maken: meteen afronden.
-                    try:
-                        self.lms.power_off(pid)
-                    except RequestError as exc:
-                        LOGGER.warning("Could not power off %s: %s", pid, exc)
+                    self._switch_off(pid, player["name"])
                     self.state_store.stop_session(pid)
                     self._clear_runtime_state(pid)
                     return {
@@ -2617,7 +2679,7 @@ class SessionManager:
             "stopped": True,
         }
 
-    def hard_stop(self, player_id: str) -> None:
+    def hard_stop(self, player_id: str, player_name: Optional[str] = None) -> None:
         """Stop de weergave direct: speler uit en sessie opruimen.
 
         Dit is de "nog een keer op de knop"-actie: geen wachtrij die doorloopt,
@@ -2632,10 +2694,7 @@ class SessionManager:
                 self.lms.clear_queue(player_id)
             except RequestError as exc:
                 LOGGER.warning("Could not clear the queue of %s: %s", player_id, exc)
-            try:
-                self.lms.power_off(player_id)
-            except RequestError as exc:
-                LOGGER.warning("Could not power off %s: %s", player_id, exc)
+            self._switch_off(player_id, player_name)
             self.state_store.stop_session(player_id)
             self._clear_runtime_state(player_id)
     def _offline_payload(
@@ -2906,6 +2965,146 @@ class SessionManager:
 
         return False
 
+    def _schedule_auto_resume(self, player_id: str, seconds: int) -> None:
+        """Plan (optioneel) een automatische hervatting na een onderbreking."""
+        timer = threading.Timer(max(seconds, 5), self._auto_resume, args=(player_id,))
+        timer.daemon = True
+        self._auto_resume_timers = self._auto_resume_timers[-20:] + [timer]
+        timer.start()
+
+    def _auto_resume(self, player_id: str) -> None:
+        session = self.state_store.get_session(player_id)
+        if session is None:
+            return
+
+        if time.time() < self._self_stop_until.get(player_id, 0.0):
+            # De engine heeft hier zelf net gestopt (bijv. een receiver-reset);
+            # dan niet tegenwerken.
+            LOGGER.info("Geen automatische hervatting voor %s: de engine stopte hier zelf net.", player_id)
+            return
+
+        try:
+            status = self.lms.status_brief(player_id)
+        except RequestError:
+            return
+        if str(status.get("mode") or "").lower() == "play":
+            return
+        try:
+            self.resume_suspended(None, player_id)
+        except RequestError as exc:
+            LOGGER.warning("Automatisch hervatten van %s lukte niet: %s", player_id, exc)
+
+    def resume_suspended(
+        self,
+        player_name: Optional[str] = None,
+        player_id: Optional[str] = None,
+        room: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Hervat een sessie die van buitenaf gestopt is, op dezelfde plek.
+
+        Bedoeld voor een onderbreking die de engine niet zelf veroorzaakte, zoals
+        een deurbel-feed die de Cast-sessie overneemt: Homey roept dit aan als de
+        feed klaar is. We zoeken het nummer en de positie van vóór de
+        onderbreking op en gaan daar verder - dus niet het lied opnieuw vanaf 0.
+        """
+        if room and not (player_name or player_id):
+            player = self._resolve_zone(room=room)["player"]
+        else:
+            player = self.lms.resolve_player(player_name, player_id)
+        pid = player["playerid"]
+
+        session = self.state_store.get_session(pid)
+        if session is None:
+            raise RequestError(
+                "Er loopt geen playlist op deze speler; er valt niets te hervatten.",
+                HTTPStatus.NOT_FOUND,
+            )
+
+        try:
+            status = self.lms.status_brief(pid)
+        except RequestError:
+            status = {}
+
+        if str(status.get("mode") or "").lower() == "play":
+            return {
+                "ok": True,
+                "resumed": False,
+                "reason": "playing",
+                "player_id": pid,
+                "player_name": player["name"],
+            }
+
+        punt = self._suspend_point.get(pid) or {}
+        index = int(punt.get("index", status.get("playlist_cur_index") or 0))
+        position = float(punt.get("position") or 0.0)
+
+        power = status.get("power")
+        if power is not None and int(power) == 0:
+            self.lms.power_on(pid)
+
+        self._manual_suspend_reason.pop(pid, None)
+        self._mark_remote_skip(pid)
+
+        # Starten en controleren of het ook echt loopt. Vlak na een overname is de
+        # bridge soms nog bezig de receiver op te starten; dan verdwijnt `play`
+        # in het niets en blijft de tijd op de oude positie staan (gezien op
+        # 11 december 15:05, Slaapkamer).
+        gestart = False
+        for poging in range(3):
+            self.lms.play_index(pid, max(0, index))
+            if position > 1.0:
+                try:
+                    self.lms.seek(pid, position)
+                except RequestError as exc:
+                    LOGGER.warning("Kon niet naar %.1fs zoeken op %s: %s", position, pid, exc)
+            self.lms.play(pid)
+            if self._wait_for_playback(pid, 5.0):
+                gestart = True
+                break
+            LOGGER.info(
+                "Hervatten van %s (%s) loopt nog niet; poging %s opnieuw.",
+                player["name"],
+                pid,
+                poging + 2,
+            )
+
+        LOGGER.info(
+            "Hervat %s (%s) op index %s, positie %.1fs (gestart=%s).",
+            player["name"],
+            pid,
+            index,
+            position,
+            gestart,
+        )
+        return {
+            "ok": True,
+            "resumed": True,
+            "started": gestart,
+            "player_id": pid,
+            "player_name": player["name"],
+            "index": index,
+            "position": position,
+        }
+
+    def _wait_for_playback(self, player_id: str, seconds: float) -> bool:
+        """True als de speler binnen `seconds` echt begint te spelen (tijd loopt)."""
+        deadline = time.time() + max(seconds, 1.0)
+        vorige: Optional[float] = None
+        while time.time() < deadline:
+            try:
+                status = self.lms.status_brief(player_id)
+            except RequestError:
+                status = {}
+            if str(status.get("mode") or "").lower() == "play":
+                tijd = float(status.get("time") or 0.0)
+                if vorige is not None and tijd > vorige + 0.2:
+                    return True
+                vorige = tijd
+            else:
+                vorige = None
+            time.sleep(0.5)
+        return False
+
     def toggle_playlist(
         self,
         playlist_name: Optional[str],
@@ -2952,7 +3151,7 @@ class SessionManager:
             }
 
         if session.get("stop_after_track"):
-            self.hard_stop(pid)
+            self.hard_stop(pid, player["name"])
             return {
                 "player_id": pid,
                 "player_name": player["name"],
@@ -2989,7 +3188,7 @@ class SessionManager:
                 player_id,
                 reason,
             )
-            self._release_mid_track(player_id)
+            self._release_mid_track(player_id, session.get("player_name"))
             self.state_store.stop_session(player_id)
             self._clear_runtime_state(player_id)
 
@@ -3321,6 +3520,14 @@ class PlaylistApiHandler(BaseHTTPRequestHandler):
                     immediate,
                 )
                 result = self.engine.session_manager.announce_track(track_id, player_name, room, immediate)
+                json_response(self, HTTPStatus.OK, result)
+                return
+
+            if route == "/api/resume":
+                player_name = self._param(payload, query, "player_name")
+                room = self._param(payload, query, "room")
+                LOGGER.info("Resume request: player_name=%s room=%s", player_name, room)
+                result = self.engine.session_manager.resume_suspended(player_name, None, room)
                 json_response(self, HTTPStatus.OK, result)
                 return
 

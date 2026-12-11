@@ -628,6 +628,14 @@ Instellingen in /usr/local/slimserver/prefs/castbridge.xml (bijgewerkt 11-11-202
   deze spelers geen voortgangsbalk en geen afstandsbediening.
   Let op: een nieuw toegevoegde speaker erft de <common>-instellingen (flc/48k).
   Stopt een nieuw apparaat na een paar seconden? Zet hem dan ook op mp3 + 96000.
+  OPSTARTGELUIDJE (de "pling"): de JBL laat dat horen als de Cast-receiver
+  gelanceerd wordt. De bridge heeft daar geen instelling voor (alleen mode,
+  sample_rate, send_metadata, send_coverart, stop_receiver, media_volume,
+  auto_play, binding). Wat wél helpt: de receiver niet opnieuw laten starten.
+  Daarom staat KantoorSpeaker in de config onder "keep_powered_on": de engine
+  doet bij een stop nog steeds stoppen + wachtrij legen, maar geen `power 0`.
+  De Cast-sessie blijft dan in leven en bij de volgende start is er geen LAUNCH
+  (en dus geen pling). Zet daar alleen spelers zonder scherm in.
 - METADATA PER APPARAAT (sinds 6 december 2026): alle apparaten behalve de JBL
   hebben nu expliciet <send_metadata>1</send_metadata> en
   <send_coverart>1</send_coverart> in hun eigen <device>-blok. In de <common>
@@ -792,6 +800,47 @@ de muziek in die kamer op een andere speler loopt.
 Elke druk op de fysieke knop stuurt dus dezelfde POST, ongeacht de stand van de
 virtuele schakelaar. De response bevat "state" en "stop_pending" als je de
 schakelaar wilt bijwerken; de knopflow hoeft er niets mee te doen.
+
+MUZIEK HERVATTEN NA EEN ONDERBREKING VAN BUITENAF (deurbel/live-feed)
+    POST http://192.168.0.54:8787/api/resume
+    Header: X-API-Key: <token>
+    Body: {"player_name":"Slaapkamer"}          (of {"room":"Slaapkamer"})
+
+Als een Cast-speler bezet wordt door iets anders (deurbel-feed, live view), stopt
+onze muziek en blijft de wachtrij staan. De engine hervat dat automatisch: na
+`engine.auto_resume_after_suspend_seconds` (nu **25 s**) gaat hij verder op
+dezelfde plek - hetzelfde nummer, dezelfde positie, dus niet het lied opnieuw.
+De positie wordt onthouden op het moment dat de sessie stil kwam te staan.
+
+Waarom 25 s: de deurbel-feed duurt ongeveer 20 s; hervatten tijdens de feed zou
+ertegen vechten. Is de speler na die tijd alweer zelf aan het spelen, dan doet de
+engine niets.
+
+De engine controleert daarna of het ook écht begint: hij kijkt een paar seconden
+of de speeltijd vooruitloopt en stuurt de startopdracht zo nodig opnieuw (max. 3
+keer). Vlak na een overname is de bridge soms nog bezig de receiver op te starten
+en dan verdwijnt de eerste `play` in het niets - dat gebeurde op 11 december om
+15:05 (speler kwam terug op de oude positie maar liep niet). In het log staat dan
+`Hervat ... (gestart=True)`.
+
+Handmatig kan ook (bijv. direct na een korte onderbreking):
+
+    POST http://192.168.0.54:8787/api/resume
+    Header: X-API-Key: <token>
+    Body: {"player_name":"Slaapkamer"}          (of {"room":"Slaapkamer"})
+
+Antwoord: `{"ok":true,"resumed":true,"index":0,"position":22.3}` of
+`{"ok":true,"resumed":false,"reason":"playing"}` als er al weer muziek liep.
+Zonder sessie: 404 (`er valt niets te hervatten`).
+
+Let op: LMS meldt een onderbreking van buitenaf als `mode=stop` met de wachtrij
+intact - precies hetzelfde als wanneer iemand zelf op de Chromecast op stop
+drukt. Automatisch hervatten betekent dus ook dat zo'n handmatige stop na 25 s
+terugkomt. Daarom: stop de muziek via Homey (de knop), dan ruimt de engine de
+sessie op en wordt er niets hervat. Wil je het toch uit hebben, zet de waarde op
+0.
+
+AANKONDIGING OP ALLE SPELENDE SPELERS
 
 AANKONDIGING OP ALLE SPELENDE SPELERS
     POST http://192.168.0.54:8787/api/announce
