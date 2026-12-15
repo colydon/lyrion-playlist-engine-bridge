@@ -20,10 +20,12 @@
 -- Christmas schedule (local LMS time):
 -- Dec 5     : 0% Christmas (Sinterklaas only; never mix the two)
 -- Dec 1-4   : 15% Christmas
--- Dec 6-9   : 30% Christmas
--- Dec 10-15 : 50% Christmas
--- Dec 16-19 : 70% Christmas
--- Dec 20-26 : 100% Christmas
+-- Dec 6-8   : 20% Christmas
+-- Dec 9-11  : 30% Christmas
+-- Dec 12-14 : 40% Christmas
+-- Dec 15-20 : 50% Christmas
+-- Dec 21-24 : 70% Christmas
+-- Dec 25-26 : 100% Christmas
 -- Dec 27-Nov 30: 0% Christmas
 --
 -- New Year schedule (local LMS time, genre NewYear):
@@ -72,12 +74,15 @@ settings as (
         case
             -- Dec 5: Sinterklaas only, keep Christmas completely out.
             when strftime('%m-%d', 'now', 'localtime') = '12-05' then 0.00
-            -- Rustig opbouwen: 15% -> 30% -> 50% -> 70% -> 100%.
+            -- Kleinere stappen: 15 -> 20 -> 30 -> 40 -> 50 -> 70 -> 100%.
+            -- Voor 21 december nooit boven de 50%, daarna 70%, en 100% op 25 en 26 dec.
             when strftime('%m-%d', 'now', 'localtime') between '12-01' and '12-04' then 0.15
-            when strftime('%m-%d', 'now', 'localtime') between '12-06' and '12-09' then 0.30
-            when strftime('%m-%d', 'now', 'localtime') between '12-10' and '12-15' then 0.50
-            when strftime('%m-%d', 'now', 'localtime') between '12-16' and '12-19' then 0.70
-            when strftime('%m-%d', 'now', 'localtime') between '12-20' and '12-26' then 1.00
+            when strftime('%m-%d', 'now', 'localtime') between '12-06' and '12-08' then 0.20
+            when strftime('%m-%d', 'now', 'localtime') between '12-09' and '12-11' then 0.30
+            when strftime('%m-%d', 'now', 'localtime') between '12-12' and '12-14' then 0.40
+            when strftime('%m-%d', 'now', 'localtime') between '12-15' and '12-20' then 0.50
+            when strftime('%m-%d', 'now', 'localtime') between '12-21' and '12-24' then 0.70
+            when strftime('%m-%d', 'now', 'localtime') between '12-25' and '12-26' then 1.00
             else 0.00
         end as christmas_share,
         -- Nieuwjaar: alleen op 1 januari, en dan als eigen pool. 10% van de

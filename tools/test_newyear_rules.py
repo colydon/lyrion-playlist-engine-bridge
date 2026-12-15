@@ -194,13 +194,13 @@ def test_seasonal_gate(connection: sqlite3.Connection) -> None:
     check(100 not in seen, "KerstMix op 22 nov: NewYear-only nummer 100 speelde mee")
     check(seen <= {101, 102, 103}, f"KerstMix op 22 nov: onverwachte ids {sorted(seen)}")
 
-    # 20 december: het nummer met Kerst + NewYear volgt de kerstregels.
+    # 25 december (100% kerst): het nummer met Kerst + NewYear volgt de kerstregels.
     for playlist in ("DagMix", "AvondMix"):
-        sql = sql_for(playlist, "12-20")
+        sql = sql_for(playlist, "12-25")
         seen = {run_sample(connection, sql) for _ in range(40)}
-        check(100 not in seen, f"{playlist} op 20 dec: NewYear-only nummer 100 speelde mee")
-        check(seen <= {101, 102, 103}, f"{playlist} op 20 dec: onverwachte ids {sorted(seen)}")
-        check(bool(seen & {101, 102, 103}), f"{playlist} op 20 dec: geen kerstnummers gekozen")
+        check(100 not in seen, f"{playlist} op 25 dec: NewYear-only nummer 100 speelde mee")
+        check(seen <= {101, 102, 103}, f"{playlist} op 25 dec: onverwachte ids {sorted(seen)}")
+        check(bool(seen & {101, 102, 103}), f"{playlist} op 25 dec: geen kerstnummers gekozen")
 
     sql = sql_for("KerstMix", "12-20")
     seen = {run_sample(connection, sql) for _ in range(20)}
@@ -282,9 +282,13 @@ def test_christmas_schedule(connection: sqlite3.Connection) -> None:
     """Het kerstaandeel loopt geleidelijk op; lees het direct uit de SQL."""
     schedule = {
         "11-30": 0.00, "12-01": 0.15, "12-04": 0.15, "12-05": 0.00,
-        "12-06": 0.30, "12-09": 0.30, "12-10": 0.50, "12-15": 0.50,
-        "12-16": 0.70, "12-19": 0.70, "12-20": 1.00, "12-26": 1.00, "12-27": 0.00,
+        "12-06": 0.20, "12-08": 0.20, "12-09": 0.30, "12-11": 0.30,
+        "12-12": 0.40, "12-14": 0.40, "12-15": 0.50, "12-20": 0.50,
+        "12-21": 0.70, "12-24": 0.70, "12-25": 1.00, "12-26": 1.00, "12-27": 0.00,
     }
+    for day, expected in schedule.items():
+        if day.startswith("12-") and day <= "12-20":
+            check(expected <= 0.50, f"{day}: kerstaandeel {expected} mag niet boven 0,50")
     for playlist in ("DagMix", "AvondMix", "SummerMix"):
         for day, expected in schedule.items():
             text = sql_for(playlist, day)

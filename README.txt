@@ -91,15 +91,23 @@ bereikbaar is, DNS een naam kan opzoeken én het jaar >= 2024 is, en start dan p
 CHRISTMAS SCHEDULE (local LMS time)
 - Dec 5: 0% (Sinterklaas only, never combine the two)
 - Dec 1-4: 15%
-- Dec 6-9: 30%
-- Dec 10-15: 50%
-- Dec 16-19: 70%
-- Dec 20-26: 100%
+- Dec 6-8: 20%
+- Dec 9-11: 30%
+- Dec 12-14: 40%
+- Dec 15-20: 50%
+- Dec 21-24: 70%
+- Dec 25-26: 100%
 - Dec 27-Nov 30: 0%
 
-Het aandeel loopt dus geleidelijk op in plaats van in twee grote stappen. Het
-is een kans per selectie, geen quotum per uur: op een dag met 15% komt er
-gemiddeld ongeveer 1 op de 7 nummers uit de kerstpool.
+Het aandeel loopt dus in kleinere stappen op (15 -> 20 -> 30 -> 40 -> 50 -> 70
+-> 100) in plaats van in grote sprongen. Voor 21 december komt het nooit boven de
+50%.
+Het is een kans per selectie, geen quotum per uur: op een dag met 20% komt er
+gemiddeld ongeveer 1 op de 5inere stappen op (15 -> 20 -> 30 -> 40 -> 50 -> 70
+-> 100) in plaats van in grote sprongen. Voor 21 december komt het nooit boven de
+50%.
+Het is een kans per selectie, geen quotum per uur: op een dag met 20% komt er
+gemiddeld ongeveer 1 op de 5 nummers uit de kerstpool.
 
 SINTERKLAAS SCHEDULE (local LMS time)
 - Dec 5: 20% in DagMix (07:00-18:00) en 50% in AvondMix (18:00-07:00)
