@@ -25,6 +25,16 @@ MAX_FAILED_CHECKS=2
 # netmounts.conf is niet leesbaar voor tc.
 MOUNT_HELPER="$ENGINE_DIR/mount_music.sh"
 
+# Ramdisk-bewaking: piCorePlayer draait volledig in RAM (/ en /var zijn tmpfs,
+# samen ~830 MB). Op 26-12-2026 liep / vol doordat castbridge.log (debug-logging
+# van de CastBridge) 750 MB werd; de OOM-killer schoot daarna slimserver.pl neer
+# en was LMS uren weg. Deze controle ruimt de bridge-logs op zodra de tmpfs boven
+# de drempel komt, zodat dat niet opnieuw gebeurt.
+RAMLIMIT_PERCENT=80
+CASTBRIDGE_LOG="/var/log/slimserver/castbridge.log"
+ENGINE_LOG_MAX_BYTES=33554432
+RAM_WARNED=0
+
 timestamp() {
     date '+%Y-%m-%d %H:%M:%S'
 }
@@ -59,6 +69,27 @@ engine_healthcheck() {
         curl -fsS --max-time "$HEALTH_TIMEOUT" -H "X-API-Key: $API_TOKEN" "$HEALTH_URL" >/dev/null 2>&1
     else
         curl -fsS --max-time "$HEALTH_TIMEOUT" "$HEALTH_URL" >/dev/null 2>&1
+    fi
+}
+
+check_ramdisk() {
+    used=$(df -P / 2>/dev/null | tail -n 1 | awk '{print $5}' | tr -dc '0-9')
+    if [ -n "$used" ] && [ "$used" -ge "$RAMLIMIT_PERCENT" ]; then
+        if [ "$RAM_WARNED" = "0" ]; then
+            log_line "Ramdisk is ${used}% full; clearing the bridge log and oversized engine log."
+            RAM_WARNED=1
+        fi
+        : > "$CASTBRIDGE_LOG" 2>/dev/null
+        rm -f "${CASTBRIDGE_LOG}.0" 2>/dev/null
+        if [ -f "$ENGINE_LOG" ]; then
+            size=$(wc -c < "$ENGINE_LOG" 2>/dev/null | tr -dc '0-9')
+            if [ -n "$size" ] && [ "$size" -gt "$ENGINE_LOG_MAX_BYTES" ]; then
+                tail -n 2000 "$ENGINE_LOG" > "$ENGINE_LOG.tmp" 2>/dev/null \
+                    && mv "$ENGINE_LOG.tmp" "$ENGINE_LOG" 2>/dev/null
+            fi
+        fi
+    else
+        RAM_WARNED=0
     fi
 }
 
@@ -129,6 +160,10 @@ while :; do
             FAILED_CHECKS=0
         fi
     fi
+
+    # Ramdisk vol? Dan eerst ruimte maken: een volle tmpfs betekent OOM en een
+    # neergeschoten LMS.
+    check_ramdisk
 
     # Muziekshare: bij een mislukte mount bij de start komt hij hier binnen een
     # ronde alsnog terug. Zonder share speelt er niets, ook al is de engine gezond.

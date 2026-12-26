@@ -4,6 +4,7 @@ Draaien vanaf de repo-root:  python3 tools/test_control_api.py
 Schrijft alleen tijdelijke bestanden in .tmp/ (gitignored).
 """
 import json
+import logging
 import sqlite3
 import sys
 import threading
@@ -48,6 +49,17 @@ class FakeLms(BaseHTTPRequestHandler):
         if params[0] == "players":
             body = {"result": {"count": 2, "players_loop": list(FakeLms.players.values())}}
         elif params[0] == "status":
+            # Echte LMS antwoordt een onbekende speler (app dicht, toestel uit) met een
+            # leeg resultaat; de engine ziet dat als "niet leesbaar".
+            if ref not in FakeLms.state:
+                body = {"result": []}
+                raw = json.dumps(body).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
             # Speelt de speler, dan loopt de tijd door; zo kan de engine meten of
             # er echt nog iets speelt (zie _is_playing_now).
             if FakeLms.state[ref].get("mode") == "play" and not FakeLms.frozen:
@@ -392,6 +404,41 @@ def main() -> int:
     manager._watch_stop_after_track("bb:bb")
     check("waker rondt af op het einde van het nummer", manager.state_store.get_session("bb:bb") is None)
     check("waker zet de speler uit", ("bb:bb", ["power", "0"]) in FakeLms.commands, str(FakeLms.commands))
+
+    # Een speler die niet (meer) bij LMS bekend is — de telefoon-speler van LyrionJS
+    # als de app dicht is, de laptop als hij uit staat — houdt zijn sessie (zodat hij
+    # vanzelf weer oppakt), maar mag het log niet elke ronde vullen.
+    class _Teller(logging.Handler):
+        def __init__(self):
+            super().__init__()
+            self.meldingen = []
+
+        def emit(self, record):
+            self.meldingen.append(record.getMessage())
+
+    onbekend = "cc:cc:telefoon"
+    maak_sessie(onbekend)
+    teller = _Teller()
+    oud_niveau = pe.LOGGER.level
+    pe.LOGGER.setLevel(logging.INFO)
+    pe.LOGGER.addHandler(teller)
+    try:
+        manager._unreachable_logged_at.clear()
+        teller.meldingen.clear()
+        manager.maintain_sessions()
+        manager.maintain_sessions()
+        manager.maintain_sessions()
+    finally:
+        pe.LOGGER.removeHandler(teller)
+        pe.LOGGER.setLevel(oud_niveau)
+    van_onbekend = [melding for melding in teller.meldingen if onbekend in melding]
+    check("onbekende speler geeft hooguit één melding", len(van_onbekend) == 1, str(van_onbekend))
+    check(
+        "onbekende speler houdt zijn sessie",
+        manager.state_store.get_session(onbekend) is not None,
+    )
+    with sqlite3.connect(TMP / "test_state.db") as opruim:
+        opruim.execute("delete from sessions where player_id = ?", (onbekend,))
 
     # De zone-tests hieronder rekenen op hun eigen activiteitstijden; de
     # onderhoudslus heeft tijdens deze tests al het een en ander genoteerd.

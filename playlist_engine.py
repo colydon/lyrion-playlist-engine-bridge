@@ -1268,6 +1268,12 @@ class TrackSelector:
 
 
 class SessionManager:
+    # Een speler die niet meer bij LMS bekend is (de telefoon-speler van LyrionJS als
+    # de app dicht is, de laptop als hij uit staat) geeft elke ronde dezelfde fout.
+    # De sessie blijft staan zodat hij vanzelf weer oppakt zodra de speler terug is,
+    # maar het log hoort er niet van vol te lopen: max. 1 melding per kwartier.
+    UNREACHABLE_LOG_INTERVAL_SECONDS = 900
+
     def __init__(self, config: EngineConfig, lms: LmsClient, state_store: StateStore, selector: TrackSelector):
         self.config = config
         self.lms = lms
@@ -1276,6 +1282,7 @@ class SessionManager:
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._disconnected_since: Dict[str, float] = {}
+        self._unreachable_logged_at: Dict[str, float] = {}
         self._empty_queue_since: Dict[str, float] = {}
         self._manual_suspend_reason: Dict[str, str] = {}
         self._recover_after_disconnect: Dict[str, float] = {}
@@ -1351,6 +1358,34 @@ class SessionManager:
         self._suspend_point.pop(player_id, None)
         self._last_known_position.pop(player_id, None)
         self._stop_after_index.pop(player_id, None)
+        self._unreachable_logged_at.pop(player_id, None)
+
+    def _note_unreachable_player(self, player_id: str) -> None:
+        """Meld een onleesbare speler hooguit één keer per kwartier.
+
+        De sessie blijft in de state-db staan (anders moet de gebruiker hem na
+        terugkomst opnieuw starten); alleen de melding wordt getemperd. Is de
+        speler niet bij LMS bekend, dan is dat geen storing maar een stand.
+        """
+        now = time.monotonic()
+        last = self._unreachable_logged_at.get(player_id)
+        if last is not None and now - last < self.UNREACHABLE_LOG_INTERVAL_SECONDS:
+            return
+        self._unreachable_logged_at[player_id] = now
+        minutes = self.UNREACHABLE_LOG_INTERVAL_SECONDS // 60
+        try:
+            known = self.lms.find_player(None, player_id) is not None
+        except RequestError:
+            known = True
+        if known:
+            LOGGER.warning("Could not read LMS status for player %s", player_id)
+        else:
+            LOGGER.info(
+                "Player %s is not known to LMS right now; keeping its session until it returns "
+                "(this message repeats at most every %s minutes).",
+                player_id,
+                minutes,
+            )
 
     def _can_attempt_recovery(self, player_id: str, now: float) -> bool:
         last_attempt_at = self._last_recovery_attempt_at.get(player_id, 0.0)
@@ -1697,8 +1732,9 @@ class SessionManager:
             try:
                 status = self.lms.status(player_id)
             except RequestError:
-                LOGGER.warning("Could not read LMS status for player %s", player_id)
+                self._note_unreachable_player(player_id)
                 continue
+            self._unreachable_logged_at.pop(player_id, None)
 
             mode = str(status.get("mode") or "").lower()
             power = int(status.get("power") if status.get("power") is not None else 1)
